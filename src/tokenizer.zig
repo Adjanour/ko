@@ -180,8 +180,6 @@ pub const Tokenizer = struct {
         };
 
         var comment_depth: usize = 0;
-        var comment_has_newline = false;
-        var comment_newline: u32 = undefined;
 
         state: switch (State.start) {
             .start => switch (self.buffer[self.index]) {
@@ -191,24 +189,10 @@ pub const Tokenizer = struct {
                         false => continue :state .invalid,
                     }
                 },
-                ' ', '\t', '\r' => {
+                ' ', '\t', '\r', '\n' => {
                     self.index += 1;
                     result.start = self.index;
                     continue :state .start;
-                },
-                '\n' => {
-                    const newline = self.index;
-                    self.index += 1;
-                    switch (canEndStatement(self.previous_tag)) {
-                        true => {
-                            self.previous_tag = .term;
-                            return .{ .tag = .term, .start = newline, .end = newline + 1 };
-                        },
-                        false => {
-                            result.start = self.index;
-                            continue :state .start;
-                        },
-                    }
                 },
                 'a'...'z', 'A'...'Z', '_' => {
                     result.tag = .identifier;
@@ -470,52 +454,26 @@ pub const Tokenizer = struct {
                 },
                 '*' => switch (self.buffer[self.index + 1]) {
                     '/' => {
-                        // The lookahead keeps `self.index` on the `*` until
-                        // the closing delimiter is recognized.
                         comment_depth -= 1;
                         self.index += 2;
-                        switch (comment_depth) {
-                            0 => switch (comment_has_newline) {
-                                true => switch (canEndStatement(self.previous_tag)) {
-                                    true => {
-                                        // Preserve a newline inside trivia as
-                                        // a statement boundary.
-                                        self.previous_tag = .term;
-                                        return .{ .tag = .term, .start = comment_newline, .end = comment_newline + 1 };
-                                    },
-                                    false => {},
-                                },
-                                false => {},
-                            },
-                            else => continue :state .block_comment,
+
+                        if (comment_depth == 0) {
+                            result.start = self.index;
+                            continue :state .start;
                         }
-                        // The complete comment was trivia; resume at the
-                        // first byte after its closing delimiter.
-                        result.start = self.index;
-                        continue :state .start;
+
+                        continue :state .block_comment;
                     },
                     else => {
                         self.index += 1;
                         continue :state .block_comment;
                     },
                 },
-                '\n' => {
-                    switch (comment_has_newline) {
-                        false => {
-                            comment_has_newline = true;
-                            comment_newline = self.index;
-                        },
-                        true => {},
-                    }
-                    self.index += 1;
-                    continue :state .block_comment;
-                },
                 else => {
                     self.index += 1;
                     continue :state .block_comment;
                 },
             },
-
             .equal => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
@@ -614,7 +572,6 @@ pub const Tokenizer = struct {
                     },
                     '*' => {
                         comment_depth = 1;
-                        comment_has_newline = false;
                         self.index += 1;
                         continue :state .block_comment;
                     },
@@ -678,26 +635,6 @@ pub const Tokenizer = struct {
         result.end = self.index;
         self.previous_tag = result.tag;
         return result;
-    }
-
-    fn canEndStatement(tag: ?Token.Tag) bool {
-        const actual = tag orelse return false;
-        return switch (actual) {
-            .identifier,
-            .number_literal,
-            .string_literal,
-            .char_literal,
-            .keyword_true,
-            .keyword_false,
-            .keyword_return,
-            .keyword_break,
-            .keyword_continue,
-            .r_paren,
-            .r_bracket,
-            .r_brace,
-            => true,
-            else => false,
-        };
     }
 };
 
@@ -847,12 +784,6 @@ test "tokenizer: statement terminators" {
         .{ .tag = .identifier, .start = 6, .end = 10 },
     });
 
-    try testTokenize("value\nnext", &.{
-        .{ .tag = .identifier, .start = 0, .end = 5 },
-        .{ .tag = .term, .start = 5, .end = 6 },
-        .{ .tag = .identifier, .start = 6, .end = 10 },
-    });
-
     try testTokenize("value +\nnext", &.{
         .{ .tag = .identifier, .start = 0, .end = 5 },
         .{ .tag = .plus, .start = 6, .end = 7 },
@@ -861,7 +792,6 @@ test "tokenizer: statement terminators" {
 
     try testTokenize("value\n\nnext", &.{
         .{ .tag = .identifier, .start = 0, .end = 5 },
-        .{ .tag = .term, .start = 5, .end = 6 },
         .{ .tag = .identifier, .start = 7, .end = 11 },
     });
 }
@@ -874,13 +804,11 @@ test "tokenizer: line and nested block comments" {
 
     try testTokenize("value // note\nnext", &.{
         .{ .tag = .identifier, .start = 0, .end = 5 },
-        .{ .tag = .term, .start = 13, .end = 14 },
         .{ .tag = .identifier, .start = 14, .end = 18 },
     });
 
     try testTokenize("value /* note\nmore */ next", &.{
         .{ .tag = .identifier, .start = 0, .end = 5 },
-        .{ .tag = .term, .start = 13, .end = 14 },
         .{ .tag = .identifier, .start = 22, .end = 26 },
     });
 
@@ -1050,7 +978,7 @@ test "tokenizer: Kō loops and conditional capture" {
 }
 
 test "tokenizer: Kō example program contains no invalid tokens" {
-    const source = @embedFile("alternative-example.ko");
+    const source = @embedFile("example.ko");
     var tokenizer = Tokenizer.init(source);
 
     while (true) {

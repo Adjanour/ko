@@ -1,14 +1,13 @@
 
 # Kō v0 Annotated Grammar
 
-> **Current status:** This is planned parser design. The repository currently
-> implements only the tokenizer.
+> **Current status:** Parser in progress.
 
 Current declaration and control-flow direction:
 
 ```ko
-name :: value
-name := value
+name :: value;
+name := value;
 Person :: struct {}
 Color :: enum {}
 parse :: (text: []u8) -> Result {}
@@ -109,12 +108,9 @@ are tokens produced by the lexer.
 # 1. Program structure
 
 ```ebnf
-(* A source file is simply a sequence of declarations and terminators.
+(* A source file is a sequence of declarations. *)
 
-   TERM appears here because blank lines / inserted statement terminators
-   may occur between top-level declarations. *)
-
-program = { declaration | TERM }, EOF ;
+program = { declaration }, EOF ;
 
 
 (* Top-level declarations are imports or uniformly named declarations. *)
@@ -123,31 +119,17 @@ declaration = import_decl | named_decl ;
 
 named_decl =
     IDENTIFIER, "::",
-    ( struct_expr | enum_expr | procedure | expression ) ;
+    ( struct_expr | enum_expr | procedure | expression, TERM ) ;
 ```
 
-An earlier version was:
-
-```ebnf
-program = { declaration }, EOF ;
-```
-
-That was completely reasonable initially.
-
-The reason it changes is the introduction of newline termination. Once the lexer can emit:
-
-```text
-TERM
-```
-
-between declarations, the parser must be willing to encounter them.
+`TERM` means an explicit semicolon. Imports and named expression declarations consume one; procedure, struct and enum definitions are self-delimiting.
 
 ---
 
 # 2. Imports and paths
 
 ```ebnf
-import_decl = "import", path ;
+import_decl = "import", path, TERM ;
 
 
 (* A path represents a qualified name.
@@ -164,7 +146,7 @@ path = IDENTIFIER, { ".", IDENTIFIER } ;
 An earlier rule:
 
 ```ebnf
-"import" IDENTIFIER ( "." IDENTIFIER )*
+"import" IDENTIFIER ( ".", IDENTIFIER )*
 ```
 
 worked.
@@ -172,7 +154,7 @@ worked.
 The improvement is simply factoring the path out because paths now occur elsewhere:
 
 ```ko
-import std.io
+import std.io;
 ```
 
 ```ko
@@ -186,7 +168,7 @@ Instead of teaching the grammar what a qualified name looks like multiple times,
 # 3. Directives
 
 ```ebnf
-(* Directives attach metadata to declarations or fields.
+(* Directives attach metadata to struct/enum declarations or fields.
 
    Examples:
 
@@ -519,7 +501,10 @@ run :: () {
 }
 ```
 
-No explicit return type means `void`.
+No explicit return type means `void`. After `::`, `()` or an opening
+parenthesis followed by `IDENTIFIER :` identifies a procedure; other
+parenthesized forms are expressions. Procedure bodies require explicit
+`return` for non-void results.
 
 ```ko
 parse :: (line: []u8) -> Row {
@@ -585,65 +570,34 @@ This is a good example of grammar becoming **smaller by finding the right abstra
 # 8. Blocks
 
 ```ebnf
-block = "{", { statement | TERM }, "}" ;
+block = "{", { statement }, [ expression ], "}" ;
 ```
 
-An earlier version:
-
-```ebnf
-block = "{", { statement }, "}" ;
-```
-
-assumed statements appeared immediately beside each other.
-
-Now consider:
+Ordinary statements require semicolons, but block-bodied control flow is self-delimiting.
 
 ```ko
 {
-    x := 10
-
-    y := 20
+    x := 10;
+    y := 20;
 }
 ```
 
-The lexer may produce approximately:
-
-```text
-{
-IDENT := NUMBER TERM
-TERM
-IDENT := NUMBER TERM
-}
-```
-
-So the block grammar must tolerate `TERM` tokens.
+A value-capable branch or recovery block can have a final expression without a semicolon. `{ 10 }` yields 10; `{ 10; }` discards it and yields void. Procedure and loop bodies accept statements only. See the canonical contract for the contextual classification of bare `if` and `match`.
 
 ---
 
 # 9. Statements
 
 ```ebnf
-statement =
-      inferred_decl
-    | typed_decl
-    | assignment
-    | defer_stmt
-    | return_stmt
-    | flow_stmt
-    | while_stmt
-    | expr_stmt ;
+statement = simple_statement, TERM | compound_statement ;
+
+simple_statement = inferred_decl | typed_decl | assignment
+    | defer_stmt | return_stmt | flow_stmt | expr_stmt ;
+
+compound_statement = while_stmt | for_stmt | if_expr | match_expr ;
 ```
 
-Notice what disappeared:
-
-```text
-if_stmt
-match_stmt
-```
-
-That is deliberate.
-
-`if` and `match` are now **expressions**.
+`if` and `match` are expressions that can also serve as self-delimiting compound statements.
 
 Therefore:
 
@@ -652,7 +606,7 @@ x := if ready {
     10
 } else {
     20
-}
+};
 ```
 
 can eventually be legal.
@@ -663,10 +617,12 @@ Likewise:
 result := match value {
     .Some(x) => x,
     .None    => 0,
-}
+};
 ```
 
-The parser does not need separate statement versions of these constructs.
+The parser reuses the expression productions for these constructs in statement position.
+An `if` used for a value requires an `else`; normally completing branches
+must produce compatible values. These are semantic requirements.
 
 ---
 
@@ -681,15 +637,15 @@ typed_decl = IDENTIFIER, ":", type, "=", expression ;
 Examples:
 
 ```ko
-x := 10
+x := 10;
 ```
 
 ```ko
-x: u64 = 10
+x: u64 = 10;
 ```
 
 ```ko
-x = 20
+x = 20;
 ```
 
 This grammar also encodes one deliberate Kō property:
@@ -725,15 +681,15 @@ assign_op =
 Examples:
 
 ```ko
-x = 10
+x = 10;
 ```
 
 ```ko
-stats.valid += 1
+stats.valid += 1;
 ```
 
 ```ko
-items[i] = value
+items[i] = value;
 ```
 
 But there is an implementation subtlety here.
@@ -751,7 +707,7 @@ stats.valid
 and:
 
 ```ko
-stats.valid += 1
+stats.valid += 1;
 ```
 
 begin identically.
@@ -770,12 +726,14 @@ If the next token is an assignment operator:
 
 then treat it as assignment.
 
-Later semantic analysis decides whether the left side is actually assignable.
+Before constructing an assignment, require the parsed left side to have the
+syntactic shape of `postfix_expr`. For example, `a + b = c` is rejected by
+the parser. Later semantic analysis decides whether the left side is actually assignable.
 
 For example:
 
 ```ko
-foo() = 10
+foo() = 10;
 ```
 
 may be syntactically parseable but semantically invalid.
@@ -799,7 +757,7 @@ defer_stmt = "defer", expression ;
 Example:
 
 ```ko
-defer file.close()
+defer file.close();
 ```
 
 I would keep this narrower than:
@@ -826,8 +784,8 @@ If Kō later wants:
 
 ```ko
 defer {
-    cleanup_a()
-    cleanup_b()
+    cleanup_a();
+    cleanup_b();
 }
 ```
 
@@ -855,44 +813,22 @@ flow_stmt =
 Examples:
 
 ```ko
-return
+return;
 ```
 
 ```ko
-return value
+return value;
 ```
 
 ```ko
-break
+break;
 ```
 
 ```ko
-continue
+continue;
 ```
 
-Remember that the lexer handles the newline distinction.
-
-Thus:
-
-```ko
-return
-value
-```
-
-becomes something approximately like:
-
-```text
-RETURN TERM
-IDENTIFIER TERM
-```
-
-not:
-
-```ko
-return value
-```
-
-This is one reason the lexer and parser contracts cannot be designed independently.
+Newlines are whitespace. `return` followed by a newline and `value;` is equivalent to `return value;`. Use `return;` to return without a value.
 
 ---
 
@@ -929,7 +865,7 @@ Examples:
 
 ```ko
 while running {
-    work()
+    work();
 }
 ```
 
@@ -937,7 +873,7 @@ and:
 
 ```ko
 while reader.next() |line| {
-    process(line)
+    process(line);
 }
 ```
 
@@ -945,7 +881,7 @@ and eventually:
 
 ```ko
 while reader.read_line() |line| {
-    process(line)
+    process(line);
 }
 ```
 
@@ -974,11 +910,11 @@ for_pattern = IDENTIFIER, { ",", IDENTIFIER } ;
 
 ```ko
 for item in items {
-    process(item)
+    process(item);
 }
 
 for i in 0..items.len {
-    process(items[i])
+    process(items[i]);
 }
 ```
 
@@ -998,7 +934,7 @@ Basic:
 
 ```ko
 if ready {
-    run()
+    run();
 }
 ```
 
@@ -1006,9 +942,9 @@ With else:
 
 ```ko
 if ready {
-    run()
+    run();
 } else {
-    wait()
+    wait();
 }
 ```
 
@@ -1016,11 +952,11 @@ Else-if:
 
 ```ko
 if x < 0 {
-    negative()
+    negative();
 } else if x == 0 {
-    zero()
+    zero();
 } else {
-    positive()
+    positive();
 }
 ```
 
@@ -1046,9 +982,9 @@ Conditional capture uses the same optional-payload rule as `while`:
 
 ```ko
 if find_user(id) |user| {
-    greet(user)
+    greet(user);
 } else {
-    report_missing_user()
+    report_missing_user();
 }
 ```
 
@@ -1082,8 +1018,8 @@ Block body:
 ```ko
 match state {
     .Ready => {
-        prepare()
-        run()
+        prepare();
+        run();
     },
 
     .Failed => stop(),
@@ -1108,14 +1044,18 @@ The type checker / exhaustiveness checker later determines whether the match is 
 
 ---
 
-# 18. Patterns
+# 19. Patterns
 
 ```ebnf
 pattern =
       "_"
     | literal
-    | IDENTIFIER
+    | "-", NUMBER
+    | binding_name
     | variant_pattern ;
+
+(* binding_name excludes the contextual wildcard `_`. *)
+binding_name = IDENTIFIER ;
 
 
 variant_pattern = ".", IDENTIFIER,
@@ -1182,7 +1122,7 @@ Nested patterns become possible because the payload contains **patterns**, not m
 That is why:
 
 ```ebnf
-pattern_list = pattern, { ",", pattern } ;
+pattern_list = pattern, { ",", pattern }, [ "," ] ;
 ```
 
 is preferable to the earlier form:
@@ -1193,7 +1133,7 @@ IDENTIFIER ( "," IDENTIFIER )*
 
 ---
 
-# 19. Expressions: the important conceptual change
+# 20. Expressions: the important conceptual change
 
 An earlier grammar said:
 
@@ -1240,7 +1180,7 @@ The grammar therefore describes expression *categories*, while a precedence tabl
 
 ---
 
-# 20. Expression layers
+# 21. Expression layers
 
 Conceptually:
 
@@ -1269,7 +1209,7 @@ postfix_expr = primary_expr, { postfix_part } ;
 
 
 postfix_part =
-      "." IDENTIFIER
+      ".", IDENTIFIER
     | "(", [ args ], ")"
     | "[", expression, "]" ;
 ```
@@ -1278,15 +1218,15 @@ Think of these as progressively building an expression outward.
 
 ---
 
-# 21. Primary expressions
+# 22. Primary expressions
 
-A primary expression is the smallest self-contained expression.
+A primary expression is a base form to which postfix operations can attach.
 
 ```ebnf
 primary_expr =
       IDENTIFIER
     | literal
-    | "(" expression ")"
+    | "(", expression, ")"
     | enum_literal
     | struct_literal
     | if_expr
@@ -1329,14 +1269,14 @@ A primary is:
 
 ---
 
-# 22. Postfix expressions
+# 23. Postfix expressions
 
 ```ebnf
 postfix_expr = primary_expr, { postfix_part } ;
 
 
 postfix_part =
-      "." IDENTIFIER
+      ".", IDENTIFIER
     | "(", [ args ], ")"
     | "[", expression, "]" ;
 ```
@@ -1425,7 +1365,7 @@ This is an extremely useful parser pattern.
 
 ---
 
-# 23. Function arguments
+# 24. Function arguments
 
 ```ebnf
 args = expression, { ",", expression }, [ "," ] ;
@@ -1464,10 +1404,10 @@ contains no args.
 
 ---
 
-# 24. Enum literals
+# 25. Enum literals
 
 ```ebnf
-enum_literal = ".", IDENTIFIER, [ "(", [ args ], ")" ] ;
+enum_literal = ".", IDENTIFIER ;
 ```
 
 Examples:
@@ -1479,6 +1419,10 @@ Examples:
 ```ko
 .Valid(id, amount)
 ```
+
+The variant name is the primary; `(id, amount)` is parsed by the ordinary
+postfix call rule. This avoids two competing parse trees. Semantic analysis
+recognizes the call as enum construction.
 
 Notice the symmetry:
 
@@ -1512,7 +1456,7 @@ expression
 
 ---
 
-# 25. Struct literals
+# 26. Struct literals
 
 ```ebnf
 struct_literal = path, "{", [ struct_initializer_list ], "}" ;
@@ -1547,7 +1491,10 @@ if x == Point { x: 1 } {
 
 is potentially difficult to distinguish visually and syntactically from the block beginning after an `if`.
 
-For v0, an unparenthesized struct literal is therefore forbidden directly in condition position.
+For v0, an unparenthesized struct literal is therefore forbidden at the outer expression level of `if`/`while` conditions, `for`
+iterables, and `match` scrutinees. Parentheses, call arguments, and indices
+restore ordinary expression parsing. The restriction propagates through
+operators at the header level.
 
 Write:
 
@@ -1556,7 +1503,8 @@ if (x == Point { x: 1 }) {
 }
 ```
 
-The EBNF does not need to encode every contextual restriction.
+The canonical grammar explicitly documents these contextual restrictions
+as normative rules outside its EBNF.
 
 The parser can carry a context flag such as:
 
@@ -1574,7 +1522,7 @@ Some are cleaner as parser-context rules.
 
 ---
 
-# 26. Literals
+# 27. Literals
 
 ```ebnf
 literal =
@@ -1608,7 +1556,7 @@ floating-point and chooses its concrete type from context.
 
 ---
 
-# 27. Unary expressions
+# 28. Unary expressions
 
 ```ebnf
 unary_expr = { unary_op }, postfix_expr ;
@@ -1678,7 +1626,7 @@ That deserves its own language decision.
 
 ---
 
-# 28. Binary operators
+# 29. Binary operators
 
 ```ebnf
 binary_op =
@@ -1705,7 +1653,7 @@ Use Pratt binding powers.
 
 ---
 
-# 29. Pratt precedence
+# 30. Pratt precedence
 
 The canonical binding powers, from lowest to highest, are:
 
@@ -1760,10 +1708,10 @@ groups approximately as:
 
 ---
 
-# 30. Pipeline expressions
+# 31. Pipeline expressions
 
 ```ebnf
-pipe_expr = binary_expr, { "|>", pipe_target } ;
+pipe_expr = range_expr, { "|>", pipe_target } ;
 
 
 pipe_target = postfix_expr ;
@@ -1805,7 +1753,8 @@ which becomes conceptually:
 process(value, config)
 ```
 
-The pipeline sits below ordinary arithmetic and boolean operators in precedence.
+The pipeline sits below range expressions, which sit below ordinary arithmetic
+and boolean operators in precedence.
 
 So:
 
@@ -1827,7 +1776,7 @@ x + f(1)
 
 ---
 
-# 31. Local error recovery
+# 32. Local error recovery
 
 ```ebnf
 recovery_expr = pipe_expr, [ "or", fallback ] ;
@@ -1853,7 +1802,7 @@ Example:
 ```ko
 id :=
     u64.parse(text)
-    or return .Incomplete("bad id")
+    or return .Incomplete("bad id");
 ```
 
 Why not write:
@@ -1874,7 +1823,8 @@ That makes the recursive relationship less constrained and makes implementation 
 
 Instead, the fallback expression drops back to `pipe_expr`.
 
-That gives `or` a clear low precedence.
+That gives `or` a clear low precedence. An ordinary unparenthesized chain
+`a or b or c` is rejected; use explicit grouping if needed.
 
 For example:
 
@@ -1890,7 +1840,7 @@ means:
 
 ---
 
-# 32. Expression statements
+# 33. Expression statements
 
 Finally:
 
@@ -1901,11 +1851,11 @@ expr_stmt = expression ;
 That permits:
 
 ```ko
-foo()
+foo();
 ```
 
 ```ko
-line |> process
+line |> process;
 ```
 
 or other expressions to appear for their effects.
@@ -1914,13 +1864,13 @@ Semantic analysis may later reject expressions that make no sense as discarded v
 
 ---
 
-# 33. Complete grammar
+# 34. Complete grammar
 
 The complete ISO-style EBNF grammar is maintained in the canonical
 [GRAMMAR.md](GRAMMAR.md). This annotated document explains the grammar
 section by section, so the complete production listing is not duplicated here.
 
-# 34. Pratt binding powers
+# 35. Pratt binding powers
 
 The parser uses this table rather than trying to encode precedence through
 recursive EBNF. These are the same binding powers specified in `GRAMMAR.md`:
@@ -1946,6 +1896,8 @@ Pipeline sits outside the normal binary Pratt table:
 ```text
 binary expression
         ↓
+range
+        ↓
 pipeline
         ↓
 or recovery
@@ -1957,6 +1909,8 @@ So the rough precedence hierarchy is:
 or                       weakest
 |
 |>
+|
+..
 |
 ||
 |
@@ -1977,7 +1931,7 @@ or                       weakest
 
 ---
 
-# 35. How the grammar evolved
+# 36. How the grammar evolved
 
 The earlier grammar was a valid initial model. Its evolution reflects the
 language features and implementation constraints added over time:
@@ -2007,9 +1961,9 @@ Make if/match expressions
     ↓
 Control flow composes with expressions
 
-Add TERM
+Require explicit TERM
     ↓
-Source formatting and parsing agree
+Newlines become whitespace
 
 Add explicit mutation/assignment
     ↓
@@ -2030,7 +1984,7 @@ inside those categories.
 
 ---
 
-# 36. Implementation invariants and design principles
+# 37. Implementation invariants and design principles
 
 ### 1. Grammar recursion models recursive syntax
 
@@ -2085,7 +2039,7 @@ This is one of the most important simplifications in the grammar.
 The parser may successfully understand:
 
 ```ko
-5 = x
+5 = x;
 ```
 
 as assignment-shaped syntax.
@@ -2157,3 +2111,78 @@ AST
 ```
 
 The grammar is the contract in between.
+
+---
+
+# 38. Normative implementation contract
+
+The following rules are shared with the canonical grammar. They resolve
+contextual decisions that cannot be read from isolated productions alone.
+
+The EBNF and the following contextual rules jointly define the planned syntax.
+They are requirements for the tokenizer/parser, not claims about the current implementation.
+
+### Statement boundaries and newlines
+
+- `TERM` is emitted only for an explicit `;`. Newlines, including those in comments, are whitespace. EOF never inserts a terminator.
+- Imports, named constant expressions, local declarations, assignments, calls, `defer`, `return`, `break`, `continue`, and other ordinary expression statements require `TERM`. Procedure, struct and enum definitions and block-bodied loops do not. Empty statements are not supported. Commas remain mandatory between list elements.
+- A standalone, unmodified `if` or `match` expression may omit its terminator. Parse the complete expression first (including `else` and any postfix/infix operators); omit `TERM` only if the entire expression is a bare `if` or `match`. A semicolon after either is allowed as an expression statement. Other expression statements require `TERM` except for a value-block tail as described below. A declaration or assignment always requires its own terminator, even when its right side is a block-bodied expression.
+- The block production is a recognition skeleton: procedure and loop bodies accept statements only; value-capable branch and recovery blocks also permit one final unterminated expression. A final bare `if` or `match` in a value-capable block is classified as its tail, not as a compound statement. No speculative newline handling is needed. Contextual rules resolve this overlap.
+
+### Block results
+
+An unterminated final expression in a value-capable block supplies its value. A terminated expression is discarded; a block without a tail yields `void` on normal completion. Procedure bodies require explicit `return` for non-void results. Loop bodies do not accept a value tail. Branch blocks used in statement position may discard their result. In value contexts, `if` must have an `else`, and normally completing branches must yield compatible types; match exhaustiveness and branch types are semantic checks. Recovery blocks must yield a compatible value or transfer control. A branch transferring control need not yield a value. `return`, `break`, and `continue` used as recovery fallbacks are part of the enclosing expression and do not consume a separate semicolon.
+
+### Contextual disambiguation
+
+- After `IDENTIFIER ::`, `(` followed by `)` or `IDENTIFIER :` commits to a procedure; otherwise parse an expression. `()` is not a standalone expression in v0. `struct` and `enum` commit to their declaration forms.
+- When parsing the outer expression of an `if`/`while` condition, `for` iterable, or `match` scrutinee, disable unparenthesized struct literals at that expression level, including binary operands, recovery and pipeline targets. The first eligible `{` starts the required body or arm list. Explicitly delimited subexpressions (parentheses, call arguments, indices) restore ordinary expression parsing; nested control-flow constructs apply their own header restriction. For example `if (x == Point { x: 1 }) { ... }` is valid. `or { ... }` owns its fallback block explicitly; it does not consume the subsequent control-flow body.
+- In ordinary expression contexts, a qualified `path` immediately followed by `{` commits to a struct literal; otherwise parse the identifier and postfix field accesses normally. This is syntactic recognition, not type lookup.
+- `.Variant` is a primary expression. Its arguments, if any, are parsed exactly once by the general postfix call rule; semantic analysis recognizes a variant constructor call. Pattern payloads remain part of the pattern grammar.
+- For a statement beginning with `IDENTIFIER`, look ahead for `:=` or `:` to recognize a local declaration. Otherwise parse an expression, then inspect for an assignment operator. An assignment's left side must have the syntactic shape of `postfix_expr` (a parenthesized expression qualifies); assignability is checked semantically. Reject an unparenthesized binary/prefix/recovery/range/pipeline left side. Assignment is not an expression.
+- `many` is contextual in `[*many]T`; `_` is a wildcard token in patterns. The tokenizer emits `many` as IDENTIFIER and `_` as its dedicated underscore token. `func`, `let`, `mut`, and `as` remain ordinary identifiers. A negative numeric pattern uses separate `-` and `NUMBER` tokens.
+- `..`, `|>`, `||`, `&&`, `::`, `:=`, `->`, `=>` and compound operators must be recognized using longest match; numeric scanning must not swallow the `..` in `0..items.len`. Capture uses a single `|`, not `||` or `|>`.
+
+### Deliberate v0 limits
+
+`::` is top-level only; local initialized bindings use `:=` or `: T =`.
+Directives are supported only after `struct`/`enum` and before fields.
+Pointer operation syntax is deferred. Ordinary `a or b or c` and `a..b..c`
+are rejected; explicit grouping is permitted syntactically. Comparisons use
+left associativity; operand compatibility is checked semantically (there is
+no special chained-comparison meaning). Pipeline targets are postfix
+expressions; callable validity is semantic. For a call-shaped target, prepend
+the piped value to its outermost call arguments; otherwise call the target
+with that value. Range binds more weakly than binary operators and more
+strongly than pipeline.
+
+### Parser acceptance examples
+
+| Source fragment | Expected result |
+|---|---|
+| `x := 10; y := 20;` | Two statements |
+| `x := 10 y := 20` | Reject: missing terminator |
+| `foo() bar()` | Reject: missing terminator |
+| `f :: () {}` | Procedure declaration |
+| `v :: (10 + 20);` | Expression declaration |
+| `while running {}` | While with identifier condition |
+| `for i in 0..items.len {}` | For with half-open range |
+| `match state { .Ready => run() }` | Match on identifier |
+| `.Valid(10)` | One postfix call on variant primary |
+| `-foo().value` | Negation of field access |
+| `a - b - c` | Left-associated subtraction |
+| `a + b * c` | Addition with multiplication on right |
+| `a + b..c |> f or return fallback` | Recovery of pipeline of range |
+| `a or b or c` | Reject: ungrouped recovery chain |
+| `a + b = c` | Reject: invalid syntactic assignment LHS |
+| `foo() = x;` | Parse; semantic assignability check |
+| `if ready { 10 } else { 20 }` | Value-producing if |
+| `match x { -1 => 0, _ => 1 }` | Negative literal and wildcard patterns |
+| `x := 1` | Reject as a statement: missing semicolon |
+| `x := if ready { 10 } else { 20 };` | Declaration with value-producing branches |
+| `x := if ready { 10; } else { 20; };` | Parse; branches yield void, not integers |
+| `if ready { run(); } else { wait(); }` | Standalone control flow |
+| `while running { work() }` | Reject: missing call semicolon |
+| `x := read()\n or return .Failed;` | One statement; newline is whitespace |
+| `x := data\n |> parse;` | One pipeline statement |
+| `return\n value;` | Return with operand |
