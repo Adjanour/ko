@@ -20,7 +20,6 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the first token of the source file.
         root,
-
         /// `lhs + rhs`.
         ///
         /// The `data` field is `.node_and_node`:
@@ -29,28 +28,18 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `+` token.
         add,
-
         /// `-expr`.
         ///
         /// The `data` field is `.node`: the operand.
         ///
         /// The `main_token` field is the `-` token.
         negate,
-
         /// An integer literal such as `42`.
         ///
         /// The `data` field is `.none`.
         ///
         /// The `main_token` field is the number literal token.
         integer,
-
-        /// `?child`.
-        ///
-        /// The `data` field is `.node`: the child type.
-        ///
-        /// The `main_token` field is the `?` token.
-        type_optional,
-
         /// `import path;`.
         ///
         /// The `data` field is `.token`: one past the last token of the path.
@@ -59,7 +48,6 @@ pub const Node = struct {
         /// The `main_token` field is the `import` token. The path starts at
         /// `main_token + 1`.
         import_decl,
-
         /// `lhs - rhs`.
         ///
         /// The `data` field is `.node_and_node`:
@@ -68,7 +56,6 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `-` token.
         sub,
-
         /// `lhs * rhs`.
         ///
         /// The `data` field is `.node_and_node`:
@@ -77,7 +64,6 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `-` token.
         mul,
-
         /// `lhs / rhs`.
         ///
         /// The `data` field is `.node_and_node`:
@@ -86,10 +72,40 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `/` token.
         div,
+        /// A type error union, such as `!int`.
+        ///
+        /// The `data` field is `.node`: the error type.
+        ///
+        /// The `main_token` field is the `!` token.
         type_error_union,
+        /// `?child`.
+        ///
+        /// The `data` field is `.node`: the child type.
+        ///
+        /// The `main_token` field is the `?` token.
+        type_optional,
+        /// A slice type, such as `[]int`.
+        ///
+        /// The `data` field is `.node`: the element type.
+        ///
+        /// The `main_token` field is the `[` token.
         type_slice,
+        /// A pointer type, such as `*int`.
+        ///
+        /// The `data` field is `.node`: the pointed-to type.
+        ///
+        /// The `main_token` field is the `*` token.
         type_pointer,
-        type_many_pointer, // data.node
+        /// A many-pointer type, such as `[*many]`.
+        ///
+        /// The `data` field is `.node`: the pointed-to type.
+        ///
+        /// The `main_token` field is the `*` token.
+        type_many_pointer,
+        /// A named type, such as `Foo`.
+        ///
+        /// The `data` field is `.token`: one past the last token of the name.
+        /// The `main_token` field is the first token of the name.
         type_named, // path: main_token ..< data.token
     };
 
