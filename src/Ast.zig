@@ -106,7 +106,7 @@ pub const Node = struct {
         ///
         /// The `data` field is `.token`: one past the last token of the name.
         /// The `main_token` field is the first token of the name.
-        type_named, // path: main_token ..< data.token
+        type_named,
     };
 
     pub const Data = union {

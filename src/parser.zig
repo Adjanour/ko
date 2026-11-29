@@ -2,8 +2,8 @@ const std = @import("std");
 const tokenizer = @import("tokenizer.zig");
 const Ast = @import("Ast.zig");
 const Node = Ast.Node;
-const NodeId = Ast.NodeId;
-const TokenId = Ast.TokenId;
+const NodeIndex = Ast.NodeIndex;
+const TokenIndex = Ast.TokenIndex;
 
 pub const ParseError = error{ UnexpectedToken, OutOfMemory };
 
@@ -11,7 +11,7 @@ pub const Parser = struct {
     tokens: Ast.TokenList.Slice, // must end with .eof
     nodes: Ast.NodeList = .empty,
     allocator: std.mem.Allocator,
-    pos: TokenId = 0,
+    pos: TokenIndex = 0,
     source: [:0]const u8,
 
     fn peek(self: *const Parser) tokenizer.Token.Tag {
@@ -19,25 +19,25 @@ pub const Parser = struct {
     }
 
     // returns the index of the consumed token
-    fn advance(self: *Parser) TokenId {
+    fn advance(self: *Parser) TokenIndex {
         const id = self.pos;
         if (self.pos + 1 < self.tokens.len) self.pos += 1;
         return id;
     }
 
-    fn expect(self: *Parser, tag: tokenizer.Token.Tag) ParseError!TokenId {
+    fn expect(self: *Parser, tag: tokenizer.Token.Tag) ParseError!TokenIndex {
         if (self.peek() != tag) return error.UnexpectedToken;
         return self.advance();
     }
 
-    fn addNode(self: *Parser, node: Node) ParseError!NodeId {
-        const id: NodeId = @intCast(self.nodes.len);
+    fn addNode(self: *Parser, node: Node) ParseError!NodeIndex {
+        const id: NodeIndex = @intCast(self.nodes.len);
         try self.nodes.append(self.allocator, node);
         return id;
     }
 
     /// Returns the token index one past the path.
-    fn parsePath(self: *Parser) ParseError!TokenId {
+    fn parsePath(self: *Parser) ParseError!TokenIndex {
         _ = try self.expect(.identifier);
         while (self.peek() == .period) {
             _ = self.advance();
@@ -46,13 +46,13 @@ pub const Parser = struct {
         return self.pos;
     }
 
-    fn parseImportDecl(self: *Parser) ParseError!NodeId {
+    fn parseImportDecl(self: *Parser) ParseError!NodeIndex {
         const main_token = try self.expect(.keyword_import);
         const end = try self.parsePath();
         return self.addNode(.{ .tag = .import_decl, .main_token = main_token, .data = .{ .token = end } });
     }
 
-    fn parseDeclaration(self: *Parser) ParseError!NodeId {
+    fn parseDeclaration(self: *Parser) ParseError!NodeIndex {
         return switch (self.peek()) {
             .keyword_import => self.parseImportDecl(),
             // TODO: .identifier => named declarations
@@ -60,7 +60,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseType(self: *Parser) ParseError!NodeId {
+    fn parseType(self: *Parser) ParseError!NodeIndex {
         const main_token = self.pos;
         const tag: Node.Tag = switch (self.peek()) {
             .identifier => {
