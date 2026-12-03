@@ -48,8 +48,8 @@ pub const Parser = struct {
 
     fn parseImportDecl(self: *Parser) ParseError!NodeIndex {
         const main_token = try self.expect(.keyword_import);
-        const end = try self.parsePath();
-        return self.addNode(.{ .tag = .import_decl, .main_token = main_token, .data = .{ .token = end } });
+        const path_end = try self.parsePath();
+        return self.addNode(.{ .tag = .import_decl, .main_token = main_token, .data = .{ .token = path_end } });
     }
 
     fn parseDeclaration(self: *Parser) ParseError!NodeIndex {
@@ -64,24 +64,35 @@ pub const Parser = struct {
         const main_token = self.pos;
         const tag: Node.Tag = switch (self.peek()) {
             .identifier => {
-                const end = try self.parsePath();
-                return self.addNode(.{ .tag = .type_named, .main_token = main_token, .data = .{ .token = end } });
+                const path_end = try self.parsePath();
+                return self.addNode(.{ .tag = .type_named, .main_token = main_token, .data = .{ .token = path_end } });
             },
-            .question_mark => .type_optional,
-            .bang => .type_error_union,
-            .asterisk => .type_pointer,
+            .question_mark => blk: {
+                _ = try self.expect(.question_mark);
+                break :blk .type_optional;
+            },
+            .bang => blk: {
+                _ = try self.expect(.bang);
+                break :blk .type_error_union;
+            },
+            .asterisk => blk: {
+                _ = try self.expect(.asterisk);
+                break :blk .type_pointer;
+            },
             .l_bracket => blk: {
-                _ = self.advance();
-                if (self.peek() == .r_bracket) break :blk .type_slice;
+                _ = try self.expect(.l_bracket);
+                if (self.peek() == .r_bracket) {
+                    _ = try self.expect(.r_bracket);
+                    break :blk .type_slice;
+                }
                 _ = try self.expect(.asterisk);
                 const word = self.tokens.get(try self.expect(.identifier));
                 if (!std.mem.eql(u8, self.source[word.start..word.end], "many")) return error.UnexpectedToken;
-                if (self.peek() != .r_bracket) return error.UnexpectedToken;
+                _ = try self.expect(.r_bracket);
                 break :blk .type_many_pointer;
             },
             else => return error.UnexpectedToken,
         };
-        _ = self.advance(); // the `?`, `!`, `*` or closing `]`
         const child = try self.parseType();
         return self.addNode(.{ .tag = tag, .main_token = main_token, .data = .{ .node = child } });
     }
@@ -89,6 +100,7 @@ pub const Parser = struct {
 
 test "?[*many]a.b" {
     const source = "?[*many]a.b";
+    // The parser takes tokens directly; these spans are byte offsets with an exclusive end.
     const tokens_from_source = [_]tokenizer.Token{
         .{ .tag = .question_mark, .start = 0, .end = 1 },
         .{ .tag = .l_bracket, .start = 1, .end = 2 },
@@ -109,10 +121,18 @@ test "?[*many]a.b" {
 
     const root = try p.parseType();
     const s = p.nodes.slice();
-    try std.testing.expectEqual(2, root);
+    const named_node: NodeIndex = 0;
+    const many_pointer_node: NodeIndex = 1;
+    const optional_node: NodeIndex = 2;
+
+    // Recursive parsing appends the innermost node first, then each parent.
+    try std.testing.expectEqual(optional_node, root);
     try std.testing.expectEqualSlices(Node.Tag, &.{ .type_named, .type_many_pointer, .type_optional }, s.items(.tag));
-    try std.testing.expectEqual(8, s.items(.data)[0].token);
-    try std.testing.expectEqual(1, s.items(.data)[root].node);
+    try std.testing.expectEqual(8, s.items(.data)[named_node].token);
+    try std.testing.expectEqual(named_node, s.items(.data)[many_pointer_node].node);
+    try std.testing.expectEqual(many_pointer_node, s.items(.data)[optional_node].node);
+
+    // Keep this otherwise-unused parser entry point semantically analyzed.
     _ = &Parser.parseDeclaration;
 }
 

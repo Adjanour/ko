@@ -1,8 +1,8 @@
-import std.io
-import std.mem
+import std.io;
+import std.mem;
 
-MAX_ROWS :: 10_000
-MIN_AMOUNT :: 0.0
+MAX_ROWS :: 10_000;
+MIN_AMOUNT :: 0.0;
 
 Stats :: struct {
     valid: u64,
@@ -25,66 +25,66 @@ Report :: struct {
 normalize_vendor :: (vendor: []u8) -> []u8 {
     return vendor
         |> trim
-        |> lowercase
+        |> lowercase;
 }
 
 parse_row :: (line: []u8) -> Row {
-    parts := line.split(',')
+    parts := line.split(',');
 
     if parts.len != 3 {
-        return .Corrupt
+        return .Corrupt;
     }
 
     id := u64.parse(parts[0])
-        or return .Incomplete("invalid id")
+        or return .Incomplete("invalid id");
 
     amount := f64.parse(parts[1])
-        or return .Incomplete("invalid amount")
+        or return .Incomplete("invalid amount");
 
     if amount < MIN_AMOUNT {
-        return .Incomplete("negative amount")
+        return .Incomplete("negative amount");
     }
 
-    vendor := normalize_vendor(parts[2])
+    vendor := normalize_vendor(parts[2]);
 
     if vendor.first() |first_byte| {
         if first_byte == '#' {
-            return .Incomplete("reserved vendor prefix")
+            return .Incomplete("reserved vendor prefix");
         }
     } else {
-        return .Incomplete("missing vendor")
+        return .Incomplete("missing vendor");
     }
 
-    return .Valid(id, amount, vendor)
+    return .Valid(id, amount, vendor);
 }
 
 summarize :: (lines: [][]u8, arena: mem.Arena) -> Report {
-    defer arena.release_unused()
+    defer arena.release_unused();
 
     stats := Stats {
         valid: 0,
         incomplete: 0,
         corrupt: 0,
         total: 0.0,
-    }
+    };
 
-    accepted := arena.list(Row)
+    accepted := arena.list(Row);
 
     for line in lines {
-        row := parse_row(line)
+        row := parse_row(line);
 
         match row {
             .Valid(id, amount, vendor) => {
-                stats.valid += 1
-                stats.total += amount
-                accepted.append(.Valid(id, amount, vendor))
+                stats.valid += 1;
+                stats.total += amount;
+                accepted.append(.Valid(id, amount, vendor));
             },
             .Incomplete(reason) => {
-                stats.incomplete += 1
-                io.warn(reason)
+                stats.incomplete += 1;
+                io.warn(reason);
             },
             .Corrupt => {
-                stats.corrupt += 1
+                stats.corrupt += 1;
             },
         }
     }
@@ -92,11 +92,11 @@ summarize :: (lines: [][]u8, arena: mem.Arena) -> Report {
     return Report {
         stats: stats,
         accepted: accepted.slice(),
-    }
+    };
 }
 
 print_report :: (report: Report) {
-    io.print("accepted rows")
+    io.print("accepted rows");
 
     for row, index in report.accepted {
         match row {
@@ -109,26 +109,26 @@ print_report :: (report: Report) {
     }
 
     for bucket in 0..4 {
-        io.print_bucket(bucket)
+        io.print_bucket(bucket);
     }
 
-    io.print_stats(report.stats)
+    io.print_stats(report.stats);
 }
 
 main :: () -> !void {
-    arena := mem.Arena.init()
-    defer arena.deinit()
+    arena := mem.Arena.init();
+    defer arena.deinit();
 
-    file := try io.open("rows.csv")
-    defer file.close()
+    file := try io.open("rows.csv");
+    defer file.close();
 
     lines := file.read_lines(arena)
-        or return .ReadFailed
+        or return .ReadFailed;
 
     if lines.first() |header| {
-        io.print_header(header)
+        io.print_header(header);
     }
 
-    report := summarize(lines, arena)
-    print_report(report)
+    report := summarize(lines, arena);
+    print_report(report);
 }
