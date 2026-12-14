@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) !void {
     var emit_ir = false;
     var emit_llvm = false;
     var native_output: ?[]const u8 = null;
+    var native_x86_output: ?[]const u8 = null;
     while (index < args.len and std.mem.startsWith(u8, args[index], "--") and !std.mem.eql(u8, args[index], "--")) {
         const option = args[index];
         index += 1;
@@ -27,11 +28,16 @@ pub fn main(init: std.process.Init) !void {
             emit_ir = true;
         } else if (command == .build and !emit_ir and !emit_llvm and std.mem.eql(u8, option, "--emit-llvm")) {
             emit_llvm = true;
-        } else if (command == .build and !emit_ir and !emit_llvm and native_output == null and
+        } else if (command == .build and !emit_ir and !emit_llvm and native_output == null and native_x86_output == null and
             std.mem.startsWith(u8, option, "--native="))
         {
             if (option.len == "--native=".len) return error.InvalidArguments;
             native_output = option["--native=".len..];
+        } else if (command == .build and !emit_ir and !emit_llvm and native_output == null and native_x86_output == null and
+            std.mem.startsWith(u8, option, "--native-x86="))
+        {
+            if (option.len == "--native-x86=".len) return error.InvalidArguments;
+            native_x86_output = option["--native-x86=".len..];
         } else return error.InvalidArguments;
     }
     const separator = for (index..args.len) |i| {
@@ -39,20 +45,20 @@ pub fn main(init: std.process.Init) !void {
     } else args.len;
     const paths = args[index..separator];
     const arguments = if (separator == args.len) &.{} else args[separator + 1 ..];
-    if (arguments.len != 0 and command != .run and (command != .build or emit_ir or emit_llvm or native_output != null)) return error.InvalidArguments;
+    if (arguments.len != 0 and command != .run and (command != .build or emit_ir or emit_llvm or native_output != null or native_x86_output != null)) return error.InvalidArguments;
     const values = try arena.alloc(ko.interpreter.Value, arguments.len);
     for (values, arguments) |*value, argument| value.* = .{ .string = argument };
     if (command == .build) {
         if (paths.len != 2 and paths.len != 3) {
             std.debug.print(
-                "Usage: ko build [--emit-ir|--emit-llvm|--native=prog] [--dep name=file.ko] <main.ko> <build.ko>\n" ++
-                    "       ko build [--emit-ir|--emit-llvm|--native=prog] <declarations.ko> <build.ko> <main.ko>\n",
+                "Usage: ko build [--emit-ir|--emit-llvm|--native=prog|--native-x86=prog] [--dep name=file.ko] <main.ko> <build.ko>\n" ++
+                    "       ko build [--emit-ir|--emit-llvm|--native=prog|--native-x86=prog] <declarations.ko> <build.ko> <main.ko>\n",
                 .{},
             );
             return error.InvalidArguments;
         }
         if (paths.len == 3 and dependencies.items.len != 0) return error.InvalidArguments;
-        return runBuild(init, paths, dependencies.items, values, if (emit_ir) .emit_ir else if (emit_llvm) .emit_llvm else if (native_output != null) .native else .run, native_output);
+        return runBuild(init, paths, dependencies.items, values, if (emit_ir) .emit_ir else if (emit_llvm) .emit_llvm else if (native_output != null) .native else if (native_x86_output != null) .native_x86 else .run, native_output orelse native_x86_output);
     }
     const path: ?[]const u8 = switch (command) {
         .run => if (paths.len != 0) paths[0] else null,
@@ -273,7 +279,7 @@ fn runBuild(
     paths: []const []const u8,
     dependencies: []const ko.modules.Dependency,
     arguments: []const ko.interpreter.Value,
-    output: enum { run, emit_ir, emit_llvm, native },
+    output: enum { run, emit_ir, emit_llvm, native, native_x86 },
     native_output: ?[]const u8,
 ) !void {
     const build_path = paths[1];
@@ -345,6 +351,35 @@ fn runBuild(
             try ll_writer.interface.flush();
             const compiled = try std.process.run(init.gpa, init.io, .{
                 .argv = &.{ "zig", "cc", ll_path, "-o", exe_path },
+            });
+            defer init.gpa.free(compiled.stdout);
+            defer init.gpa.free(compiled.stderr);
+            if (!compiled.term.success()) {
+                std.debug.print("zig cc failed:\n{s}{s}", .{ compiled.stdout, compiled.stderr });
+                return std.process.exit(1);
+            }
+        },
+        .native_x86 => {
+            const lowered = try ko.ir.lowerModule(init.gpa, &image.program, "main");
+            defer lowered.deinit(init.gpa);
+            var aw: std.Io.Writer.Allocating = .init(init.gpa);
+            defer aw.deinit();
+            ko.x86_backend.emitObject(init.gpa, &lowered, &aw.writer) catch |err| {
+                std.debug.print("x86 emitter: {s} (direct backend is scalar-subset only)\n", .{@errorName(err)});
+                return std.process.exit(1);
+            };
+            const object = try aw.toOwnedSlice();
+            defer init.gpa.free(object);
+            const exe_path = native_output orelse return error.InvalidArguments;
+            const obj_path = try std.fmt.allocPrint(init.arena.allocator(), "{s}.o", .{exe_path});
+            var obj_file = try std.Io.Dir.cwd().createFile(init.io, obj_path, .{});
+            defer obj_file.close(init.io);
+            var obj_buffer: [4096]u8 = undefined;
+            var obj_writer = obj_file.writer(init.io, &obj_buffer);
+            try obj_writer.interface.writeAll(object);
+            try obj_writer.interface.flush();
+            const compiled = try std.process.run(init.gpa, init.io, .{
+                .argv = &.{ "zig", "cc", obj_path, "-o", exe_path },
             });
             defer init.gpa.free(compiled.stdout);
             defer init.gpa.free(compiled.stderr);

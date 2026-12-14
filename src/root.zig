@@ -11,6 +11,7 @@ pub const reflection = @import("reflection.zig");
 pub const ir = @import("ir.zig");
 pub const ir_interpreter = @import("ir_interpreter.zig");
 pub const llvm_backend = @import("llvm_backend.zig");
+pub const x86_backend = @import("x86_backend.zig");
 pub const dump = @import("dump.zig");
 
 pub const Parser = parser.Parser;
@@ -27,5 +28,6 @@ test {
     _ = ir;
     _ = ir_interpreter;
     _ = llvm_backend;
+    _ = x86_backend;
     _ = dump;
 }
