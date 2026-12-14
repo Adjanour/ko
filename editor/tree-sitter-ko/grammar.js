@@ -1,0 +1,70 @@
+const list = item => optional(seq(item, repeat(seq(',', item)), optional(',')));
+
+module.exports = grammar({
+  name: 'ko',
+
+  extras: $ => [/[\s\r\n]+/, $.line_comment],
+  word: $ => $.identifier,
+  conflicts: $ => [
+    [$.module_path, $.expression],
+  ],
+
+  rules: {
+    source_file: $ => repeat(choice($.external, $.import_declaration, $.declaration, ";")),
+    import_declaration: $ => seq('import', $.module_path, ';'),
+    module_path: $ => seq($.identifier, repeat(seq('.', $.identifier))),
+    declaration: $ => seq(optional(choice('private', 'test')), $.identifier, '::', choice($.procedure, $.struct_type, $.enum_type, seq($.expression, ';'))),
+    external: $ => seq('extern', $.identifier, '::', '(', optional($.parameters), ')', optional(seq('->', $.type)), ';'),
+    directive: $ => seq('#', $.identifier, optional(seq('(', list($.expression), ')'))),
+    variant: $ => seq($.identifier, optional(seq('(', list($.field), ')'))),
+    local: $ => seq($.identifier, choice(':=', seq(':', $.type, '=')), $.expression, ';'),
+    procedure: $ => seq('(', optional($.parameters), ')', optional(seq('->', $.type)), $.block),
+    parameters: $ => seq($.parameter, repeat(seq(',', $.parameter)), optional(',')),
+    parameter: $ => seq($.identifier, ':', $.type),
+    type: $ => choice(
+      seq($.module_path, optional(seq('(', list($.expression), ')'))),
+      seq(choice('?', '!', '*'), $.type),
+      seq('[', ']', $.type),
+      seq('[', '*', 'many', ']', $.type),
+      seq('[', $.expression, ']', $.type),
+      seq('(', optional($.parameters), ')', optional(seq('->', $.type))),
+    ),
+    struct_type: $ => seq('struct', repeat($.directive), '{', list($.field), '}'),
+    field: $ => seq(repeat($.directive), $.identifier, ':', $.type),
+    enum_type: $ => seq('enum', repeat($.directive), '{', list($.variant), '}'),
+    block: $ => seq('{', repeat(choice($.declaration, $.statement)), '}'),
+    statement: $ => choice($.local, $.block, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
+
+    while_statement: $ => seq('while', $.expression, optional(seq('|', $.identifier, '|')), $.block),
+    for_statement: $ => seq('for', $.identifier, repeat(seq(',', $.identifier)), 'in', $.expression, $.block),
+
+    pattern: $ => choice($.identifier, $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
+    return_statement: $ => seq('return', optional($.expression), ';'),
+    defer_statement: $ => seq('defer', $.statement),
+    break_statement: $ => seq('break', ';'),
+    continue_statement: $ => seq('continue', ';'),
+    assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/='), $.expression, ';'),
+    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.if_expression, $.match_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
+    binary_expression: $ => choice(
+      prec.right(1, seq($.expression, 'or', choice($.expression, $.block, 'break', 'continue', seq('return', optional($.expression))))),
+      ...[['|>'], ['..'], ['||'], ['&&'], ['==', '!='], ['<', '>', '<=', '>='], ['+', '-'], ['*', '/', '%']]
+        .map((ops, i) => prec.left(i + 2, seq($.expression, ops.length === 1 ? ops[0] : choice(...ops), $.expression))),
+    ),
+    unary_expression: $ => prec(10, seq(choice('!', '-', '&', 'try'), $.expression)),
+    call_expression: $ => prec.left(11, seq($.expression, '(', list($.expression), ')')),
+    index_expression: $ => prec.left(11, seq($.expression, '[', $.expression, ']')),
+    field_expression: $ => prec.left(11, seq($.expression, '.', choice($.identifier, '*'))),
+    array_literal: $ => seq('[', list($.expression), ']'),
+    struct_literal: $ => seq($.module_path, '{', list($.field_initializer), '}'),
+    field_initializer: $ => seq($.identifier, ':', $.expression),
+    if_expression: $ => seq('if', $.expression, optional(seq('|', $.identifier, '|')), $.block, optional(seq('else', choice($.block, $.if_expression)))),
+    arm: $ => seq($.pattern, optional(seq('if', $.expression)), '=>', choice($.block, $.expression)),
+    match_expression: $ => seq('match', $.expression, '{', list($.arm), '}'),
+    literal: $ => choice($.number, $.string, $.character, 'true', 'false', 'none'),
+    number: _ => /(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)/,
+    string: _ => /"([^"\\]|\\.)*"/,
+    character: _ => /'([^'\\]|\\.)*'/,
+    identifier: _ => /[A-Za-z_][A-Za-z0-9_]*/,
+    line_comment: _ => token(seq('//', /.*/)),
+  },
+});

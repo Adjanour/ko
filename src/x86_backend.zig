@@ -1,13 +1,11 @@
-//! Phase 3 direct backend: hand-encoded x86-64 machine code in ELF64
+//! Direct backend: hand-encoded x86-64 machine code in ELF64
 //! relocatable objects, linked by `zig cc` (see docs/BACKEND_DESIGN.md).
 //!
-//! Scope is the scalar subset: bool/integer/unit locals, values, parameters,
-//! and results. Floats, aggregates, slices, strings, wrappers, and pointers
-//! are `error.UnsupportedIrOperation` here (the LLVM backend covers them);
-//! the differential corpus is the acceptance test as the subset grows.
+//! Aggregate slots use the checked type layout. Callers pass their addresses
+//! and reserve the result slot for a hidden first argument. Floating-point
+//! operations still require the LLVM backend.
 //!
-//! Conventions (unchanged from phase 1): all-spill frames (one 8-byte slot
-//! per local and per IR value below rbp), scalars in SysV registers
+//! Frames spill locals and IR values below rbp. Scalars use SysV registers
 //! (rdi rsi rdx rcx r8 r9 in, rax out), values stored canonically
 //! (sign-/zero-extended to 64 bits), checked arithmetic traps through a
 //! syscall-based `@ko_trap`-equivalent helper instead of libc writes.
@@ -194,6 +192,9 @@ const Emitter = struct {
     refl_type_size_index: ?usize = null,
     refl_field_count_index: ?usize = null,
     refl_field_offset_index: ?usize = null,
+    refl_field_size_index: ?usize = null,
+    refl_field_name_index: ?usize = null,
+    refl_alignment_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -243,6 +244,9 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "type_size")) return self.refl_type_size_index;
         if (std.mem.eql(u8, name, "field_count")) return self.refl_field_count_index;
         if (std.mem.eql(u8, name, "field_offset")) return self.refl_field_offset_index;
+        if (std.mem.eql(u8, name, "field_size")) return self.refl_field_size_index;
+        if (std.mem.eql(u8, name, "field_name")) return self.refl_field_name_index;
+        if (std.mem.eql(u8, name, "type_alignment")) return self.refl_alignment_index;
         return null;
     }
 
@@ -2255,16 +2259,15 @@ fn genPrintExt(emitter: *const Emitter, fd: u32) EmitError!FuncCode {
     return gen.code;
 }
 
-fn scanReflectionNeeds(module: *const ir.Module) [5]bool {
-    var needs: [5]bool = @splat(false);
+const ReflectionOp = enum { find_type, type_name, type_size, field_count, field_offset, field_size, field_name, type_alignment };
+
+fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
+    var needs: std.EnumSet(ReflectionOp) = .empty;
     const program = module.program;
-    const names = [_][]const u8{ "find_type", "type_name", "type_size", "field_count", "field_offset" };
     for (module.procedures) |entry| {
         if (entry.body != null) continue;
         const spelling = program.forest.spelling(entry.declaration);
-        for (names, 0..) |name, i| {
-            if (std.mem.eql(u8, spelling, name)) needs[i] = true;
-        }
+        if (std.meta.stringToEnum(ReflectionOp, spelling)) |op| needs.insert(op);
     }
     return needs;
 }
@@ -2349,16 +2352,22 @@ fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
     return gen.code;
 }
 
-fn genReflTypeName(emitter: *const Emitter) EmitError!FuncCode {
+fn genReflName(emitter: *const Emitter, names: u32, data: u32, field: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
-    // sret=rdi, id=rsi. Header = {names_data + entry.off, entry.len}.
+    // The hidden result pointer takes rdi, so id and field index arrive in rsi and rdx.
     try gen.movRegReg(.rcx, .rsi);
+    if (field) {
+        try gen.leaRodata(.rax, refl_starts_off);
+        try loadIdx8(&gen);
+        try gen.regReg(0x01, .rax, .rdx);
+        try gen.movRegReg(.rcx, .rax);
+    }
     try gen.scaleReg(.rcx, 16);
-    try gen.leaRodata(.rax, refl_names_off);
+    try gen.leaRodata(.rax, names);
     try gen.regReg(0x01, .rax, .rcx);
     try gen.loadBaseDisp(.rdx, .rax, 8); // len
     try gen.loadBaseDisp(.rcx, .rax, 0); // off
-    try gen.leaRodata(.rax, refl_names_data_off);
+    try gen.leaRodata(.rax, data);
     try gen.regReg(0x01, .rax, .rcx);
     try gen.storeBaseDisp(.rdi, 0, .rax);
     try gen.storeBaseDisp(.rdi, 8, .rdx);
@@ -2376,14 +2385,14 @@ fn genReflArrayLoad(emitter: *const Emitter, rodata_off: u32) EmitError!FuncCode
     return gen.code;
 }
 
-fn genReflFieldOffset(emitter: *const Emitter) EmitError!FuncCode {
+fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     // rcx=id; rax=starts[id]; rax+=idx(rsi); rcx=fields; rax=[rcx+rax*8]
     try gen.movRegReg(.rcx, .rdi);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen);
     try gen.regReg(0x01, .rax, .rsi);
-    try gen.leaRodata(.rcx, refl_fields_off);
+    try gen.leaRodata(.rcx, table);
     // mov rax, [rcx+rax*8]: 48 8B 04 C1
     try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc1 });
     try gen.b(0xc3);
@@ -2671,28 +2680,43 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         next_helper += 1;
     }
     const refl_needs = scanReflectionNeeds(module);
-    if (refl_needs[0]) {
+    if (refl_needs.contains(.find_type)) {
         emitter.refl_find_type_index = next_helper;
         next_helper += 1;
     }
-    if (refl_needs[1]) {
+    if (refl_needs.contains(.type_name)) {
         emitter.refl_type_name_index = next_helper;
         next_helper += 1;
     }
-    if (refl_needs[2]) {
+    if (refl_needs.contains(.type_size)) {
         emitter.refl_type_size_index = next_helper;
         next_helper += 1;
     }
-    if (refl_needs[3]) {
+    if (refl_needs.contains(.field_count)) {
         emitter.refl_field_count_index = next_helper;
         next_helper += 1;
     }
-    if (refl_needs[4]) {
+    if (refl_needs.contains(.field_offset)) {
         emitter.refl_field_offset_index = next_helper;
         next_helper += 1;
     }
-    const any_refl = refl_needs[0] or refl_needs[1] or refl_needs[2] or refl_needs[3] or refl_needs[4];
-    if (any_refl) {
+    if (refl_needs.contains(.field_size)) {
+        emitter.refl_field_size_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs.contains(.field_name)) {
+        emitter.refl_field_name_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs.contains(.type_alignment)) {
+        emitter.refl_alignment_index = next_helper;
+        next_helper += 1;
+    }
+    var field_sizes: u32 = 0;
+    var field_names: u32 = 0;
+    var field_data: u32 = 0;
+    var alignments: u32 = 0;
+    if (refl_needs.count() != 0) {
         // Descriptor tables in .rodata (sequential ids; records/primitives
         // match host TypeId backing values).
         var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -2735,6 +2759,28 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         encoded.clearRetainingCapacity();
         for (tables.fields) |field| try encoded.appendSlice(sa, std.mem.asBytes(&field.offset));
         refl_fields_off = try emitter.appendRodata(encoded.items);
+        if (refl_needs.contains(.field_size)) {
+            encoded.clearRetainingCapacity();
+            for (tables.fields) |field| try encoded.appendSlice(sa, std.mem.asBytes(&field.size));
+            field_sizes = try emitter.appendRodata(encoded.items);
+        }
+        if (refl_needs.contains(.field_name)) {
+            field_data = try emitter.appendRodata(tables.names);
+            encoded.clearRetainingCapacity();
+            for (tables.fields) |field| {
+                const entry = [2]u64{ field.name.start, field.name.count };
+                try encoded.appendSlice(sa, std.mem.asBytes(&entry));
+            }
+            field_names = try emitter.appendRodata(encoded.items);
+        }
+        if (refl_needs.contains(.type_alignment)) {
+            encoded.clearRetainingCapacity();
+            for (tables.types) |ty| {
+                const alignment: u64 = ty.alignment;
+                try encoded.appendSlice(sa, std.mem.asBytes(&alignment));
+            }
+            alignments = try emitter.appendRodata(encoded.items);
+        }
         refl_string_off = try emitter.appendRodata("string");
     }
 
@@ -2802,10 +2848,13 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.eprint_text_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 2));
     if (emitter.eprint_bytes_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 2));
     if (emitter.refl_find_type_index != null) try funcs.append(allocator, try genReflFindType(&emitter));
-    if (emitter.refl_type_name_index != null) try funcs.append(allocator, try genReflTypeName(&emitter));
+    if (emitter.refl_type_name_index != null) try funcs.append(allocator, try genReflName(&emitter, refl_names_off, refl_names_data_off, false));
     if (emitter.refl_type_size_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_sizes_off));
     if (emitter.refl_field_count_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_counts_off));
-    if (emitter.refl_field_offset_index != null) try funcs.append(allocator, try genReflFieldOffset(&emitter));
+    if (emitter.refl_field_offset_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, refl_fields_off));
+    if (emitter.refl_field_size_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, field_sizes));
+    if (emitter.refl_field_name_index != null) try funcs.append(allocator, try genReflName(&emitter, field_names, field_data, true));
+    if (emitter.refl_alignment_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, alignments));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -2902,6 +2951,9 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_type_size", .idx = emitter.refl_type_size_index },
         .{ .name = "ko_ext_field_count", .idx = emitter.refl_field_count_index },
         .{ .name = "ko_ext_field_offset", .idx = emitter.refl_field_offset_index },
+        .{ .name = "ko_ext_field_size", .idx = emitter.refl_field_size_index },
+        .{ .name = "ko_ext_field_name", .idx = emitter.refl_field_name_index },
+        .{ .name = "ko_ext_type_alignment", .idx = emitter.refl_alignment_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;

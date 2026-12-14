@@ -1,12 +1,14 @@
 import types;
 
 // Runtime reflection consumer: the build pipeline supplies the lookup
-// procedures used below (find_type, type_name, field_count, field_offset,
-// type_size) from the emitted descriptor tables at runtime.
+// procedures used below from the emitted descriptor tables at runtime.
 main :: () -> u64 {
     if find_type("Player") |id| {
         if type_name(id) != "Player" { return 0; }
         if type_size(id) != 16 { return 0; }
+        if type_alignment(id) != 8 { return 0; }
+        if field_name(id, 1) != "score" { return 0; }
+        if field_size(id, 1) != 8 { return 0; }
         total: u64 = field_count(id) * 100;
         for index in 0..field_count(id) {
             total += field_offset(id, index);

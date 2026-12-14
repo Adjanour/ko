@@ -1,0 +1,21 @@
+{
+  "grammars": [
+    {
+      "name": "ko",
+      "camelcase": "Ko",
+      "title": "Kō",
+      "scope": "source.ko",
+      "file-types": ["ko"],
+      "injection-regex": "^ko$",
+      "class-name": "TreeSitterKo"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for the Kō programming language"
+  },
+  "bindings": {
+    "c": true
+  }
+}

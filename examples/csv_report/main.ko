@@ -10,8 +10,6 @@
 import std.io;
 import std.strings;
 
-extern read_text :: (path: string) -> !string;
-
 MAX_ROWS :: 10_000;
 MIN_AMOUNT :: 0.0;
 
@@ -124,8 +122,7 @@ print_report :: (report: Report) -> void {
 }
 
 main :: (path: string) -> !u64 {
-    text := try read_text(path);
-    lines := strings.lines(text);
+    lines := try io.read_lines(path);
     report := summarize(lines);
     print_report(report);
     return report.stats.valid * 1_000_000 + report.stats.incomplete * 1_000 + report.stats.corrupt;

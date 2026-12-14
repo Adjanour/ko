@@ -1191,11 +1191,16 @@ Process output lives in `std.io`: the host externals `print_text`,
 the CLI's stdout/stderr writers; the native backend defines them over
 `write(2)`) plus ordinary procedures built on them (`print_line`,
 `println_u64`, `print_bool`, …). Output procedures return `void` and cannot
-fail observably. There is no file-writing or console-input API in v0:
-`read_text` remains the one file service, declared by the programs that
-need it, and input arrives as `main` string parameters. `std.strings`
-provides the mutable `Builder` described under strings above plus `split`,
-`lines`, `index_of`/`contains`, and `parse_u64`/`parse_f64`; `std.sort`
+fail observably. `io.read_text(path)` returns `!string`, `io.write_text(path, text)`
+returns `!void` and `io.read_lines(path)` returns `![]string`. File errors
+include the path. Console input is unavailable. Pass arguments to `main` after `--`.
+
+`strings.lines` splits LF and CRLF and preserves a lone CR. Empty input
+has no lines and a final newline adds no extra line. `strings.join(parts, separator)`
+places the separator between adjacent strings. `strings.starts_with` and
+`strings.ends_with` compare byte sequences, including empty prefixes and suffixes.
+`std.strings` also provides `Builder`, `split`, `index_of`, `contains`,
+`parse_u64` and `parse_f64`. `std.sort`
 provides in-place `sort_u64` and `binary_search_u64`. All are embedded like
 `std.mem`. `!void` is a valid result type (fallible unit), so procedures
 such as `write_text` can propagate failure with `try` in tail position:

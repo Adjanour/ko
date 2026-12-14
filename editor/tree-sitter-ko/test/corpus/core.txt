@@ -1,0 +1,60 @@
+==================
+declarations and types
+==================
+
+Capacity :: 16;
+Point :: struct { x: f64, y: f64 }
+Choice :: enum { First, Second }
+main :: (values: []u64) -> u64 {
+    return values[0];
+}
+
+---
+
+(source_file
+  (declaration
+    (identifier)
+    (expression
+      (literal
+        (number))))
+  (declaration
+    (identifier)
+    (struct_type
+      (field
+        (identifier)
+        (type
+          (module_path
+            (identifier))))
+      (field
+        (identifier)
+        (type
+          (module_path
+            (identifier))))))
+  (declaration
+    (identifier)
+    (enum_type
+      (variant (identifier))
+      (variant (identifier))))
+  (declaration
+    (identifier)
+    (procedure
+      (parameters
+        (parameter
+          (identifier)
+          (type
+            (type
+              (module_path
+                (identifier))))))
+      (type
+        (module_path
+          (identifier)))
+      (block
+        (statement
+          (return_statement
+            (expression
+              (index_expression
+                (expression
+                  (identifier))
+                (expression
+                  (literal
+                    (number)))))))))))

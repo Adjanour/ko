@@ -6,8 +6,7 @@
 // Everything else is ordinary Kō built on top.
 //
 // There is deliberately no open-file handle or console-input API here:
-// `read_text` (declared by programs that need files) and `write_text`
-// remain the whole-file services, and programs receive other input as
+// `read_text` and `write_text` operate on whole files. Programs receive other input as
 // `main` string parameters. Print procedures return void and cannot fail
 // observably; a closed/broken pipe is the host's business, matching how
 // the CLI reports results.
@@ -19,7 +18,20 @@ extern print_bytes :: (bytes: []u8) -> void;
 extern eprint_text :: (text: string) -> void;
 extern eprint_bytes :: (bytes: []u8) -> void;
 
+extern read_text :: (path: string) -> !string;
 extern write_text :: (path: string, text: string) -> !void;
+
+// Line views share the file buffer. A read failure keeps its original path.
+read_lines :: (path: string) -> ![]string {
+    text := try read_text(path);
+    return strings.lines(text);
+}
+
+test read_lines_roundtrip :: () -> !bool {
+    try write_text("ko_test_lines.txt", "one\r\ntwo\nthree");
+    lines := try read_lines("ko_test_lines.txt");
+    return lines.len == 3 && lines[0] == "one" && lines[2] == "three";
+}
 
 print_line :: (text: string) -> void {
     print_text(text);

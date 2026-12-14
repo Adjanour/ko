@@ -1,0 +1,14 @@
+// Count lines beginning with a prefix. Pass an empty prefix to count all lines.
+import std.io;
+import std.strings;
+
+main :: (path: string, prefix: string) -> !u64 {
+    lines := try io.read_lines(path);
+    count: u64 = 0;
+    for line in lines {
+        if strings.starts_with(line, prefix) {
+            count += 1;
+        }
+    }
+    return count;
+}

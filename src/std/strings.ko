@@ -128,6 +128,15 @@ lines :: (text: string) -> []string {
         return fill_slice(0, "");
     }
     parts := split(text, '\n');
+    // Only strip CR when it is part of a CRLF pair.
+    for i in 0..(parts.len - 1) {
+        line := parts[i];
+        if line.len > 0 {
+            if line[line.len - 1] == '\r' {
+                parts[i] = line[0..line.len - 1];
+            }
+        }
+    }
     if text[text.len - 1] == '\n' {
         return parts[0..parts.len - 1];
     }
@@ -235,6 +244,28 @@ test parse_numbers :: () -> bool {
     return a == 42007 && f == 42.5 && parse_u64_fails("12x") && parse_f64_fails("-1.0");
 }
 
+test lines_handles_crlf_and_lone_cr :: () -> bool {
+    rows := lines("one\r\ntwo\nthree\r");
+    if rows.len != 3 { return false; }
+    if rows[0] != "one" || rows[1] != "two" { return false; }
+    // Lone CR on the final unterminated line is data, not a newline.
+    return rows[2].len == 6 && rows[2][5] == '\r';
+}
+
+test prefix_suffix_and_join :: () -> bool {
+    if !starts_with("hello", "he") { return false; }
+    if starts_with("hello", "ez") { return false; }
+    if !starts_with("hello", "") { return false; }
+    if !ends_with("hello", "lo") { return false; }
+    if ends_with("hello", "ez") { return false; }
+    if !ends_with("hello", "") { return false; }
+    parts: []string = fill_slice(3, "");
+    parts[0] = "a";
+    parts[1] = "b";
+    parts[2] = "c";
+    return join(parts, ", ") == "a, b, c" && join(fill_slice(0, ""), ",") == "";
+}
+
 test builder_appends_bytes_and_strings :: () -> bool {
     b := init();
     write_string(&b, "ko");
@@ -263,4 +294,23 @@ test builder_reset_keeps_capacity :: () -> bool {
     reset(&b);
     write_string(&b, "ko");
     return len(b) == 2 && capacity(b) == cap && to_string(b) == "ko";
+}
+
+starts_with :: (text: string, prefix: string) -> bool {
+    if prefix.len > text.len { return false; }
+    return text[0..prefix.len] == prefix;
+}
+
+ends_with :: (text: string, suffix: string) -> bool {
+    if suffix.len > text.len { return false; }
+    return text[text.len - suffix.len..text.len] == suffix;
+}
+
+join :: (parts: []string, separator: string) -> string {
+    result := init();
+    for i in 0..parts.len {
+        if i > 0 { write_string(&result, separator); }
+        write_string(&result, parts[i]);
+    }
+    return to_string(result);
 }

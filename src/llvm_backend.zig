@@ -2537,7 +2537,12 @@ fn runCorpusCase(allocator: std.mem.Allocator, case: CorpusCase) !void {
     const arg_paths = try ga.alloc([]const u8, case.args.len);
     const arg_values = try ga.alloc(interpreter.Value, case.args.len);
     for (case.args, 0..) |arg, i| {
-        arg_paths[i] = try std.Io.Dir.cwd().realPathFileAlloc(io, arg, ga);
+        // "@path" args are canonicalized files; anything else is a literal.
+        if (std.mem.startsWith(u8, arg, "@")) {
+            arg_paths[i] = try std.Io.Dir.cwd().realPathFileAlloc(io, arg[1..], ga);
+        } else {
+            arg_paths[i] = arg;
+        }
         arg_values[i] = .{ .string = arg_paths[i] };
     }
 
@@ -2612,19 +2617,20 @@ fn runCorpusCase(allocator: std.mem.Allocator, case: CorpusCase) !void {
 test "differential corpus: examples agree across AST, IR, and native engines" {
     const allocator = std.testing.allocator;
     const cases = [_]CorpusCase{
-        .{ .source = "examples/letter_histogram/main.ko", .args = &.{"examples/letter_histogram/input.txt"}, .expected_native_stdout = "78\n", .expected_result = .{ .integer = 78 } },
+        .{ .source = "examples/letter_histogram/main.ko", .args = &.{"@examples/letter_histogram/input.txt"}, .expected_native_stdout = "78\n", .expected_result = .{ .integer = 78 } },
         .{ .source = "examples/sort_search/main.ko", .expected_native_stdout = "406\n", .expected_result = .{ .integer = 406 } },
         .{ .source = "examples/grades/main.ko", .expected_native_stdout = "260\n", .expected_result = .{ .integer = 260 } },
         .{
             .source = "examples/csv_report/main.ko",
-            .args = &.{"examples/csv_report/rows.csv"},
+            .args = &.{"@examples/csv_report/rows.csv"},
             .expected_printed = "valid: 3\nincomplete: 2\ncorrupt: 1\ntotal: 61.75\n",
             .expected_native_stdout = "valid: 3\nincomplete: 2\ncorrupt: 1\ntotal: 61.75\n3002001\n",
             .expected_result = .{ .integer = 3002001 },
         },
-        .{ .source = "examples/file_parser/app/main.ko", .args = &.{"examples/file_parser/input.txt"}, .expected_native_stdout = "42\n", .expected_result = .{ .integer = 42 } },
+        .{ .source = "examples/file_parser/app/main.ko", .args = &.{"@examples/file_parser/input.txt"}, .expected_native_stdout = "42\n", .expected_result = .{ .integer = 42 } },
         .{ .source = "examples/arena/main.ko", .expected_native_stdout = "1047002\n", .expected_result = .{ .integer = 1047002 } },
         .{ .source = "examples/std_demo/main.ko", .expected_printed = "answer=42\n1007\n", .expected_native_stdout = "answer=42\n1007\n", .expected_result = .unit },
+        .{ .source = "examples/line_count/main.ko", .args = &.{ "@examples/line_count/main.ko", "import" }, .expected_native_stdout = "2\n", .expected_result = .{ .integer = 2 } },
     };
     for (cases) |case| try runCorpusCase(allocator, case);
 }
