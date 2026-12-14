@@ -1,0 +1,12 @@
+import digits;
+
+private base :: 40;
+
+answer :: () -> u64 {
+    return base + digits.two();
+}
+
+test answer_is_42 :: () -> !bool {
+    if answer() != 42 { return fail("expected 42"); }
+    return true;
+}

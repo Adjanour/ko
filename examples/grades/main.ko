@@ -1,0 +1,68 @@
+// Letter grades from scores.
+//
+// Idioms on display: records passed and returned by value, a closed enum
+// for the grade itself (no magic numbers, no strings), `match` used as a
+// value-producing expression, and `else if` chains for threshold logic.
+
+Score :: struct {
+    points: u64,
+    bonus: u64,
+}
+
+Grade :: enum {
+    A,
+    B,
+    C,
+    D,
+    F,
+}
+
+grade :: (score: Score) -> Grade {
+    total := score.points + score.bonus;
+    if total >= 90 {
+        return .A;
+    } else if total >= 80 {
+        return .B;
+    } else if total >= 70 {
+        return .C;
+    } else if total >= 60 {
+        return .D;
+    }
+    return .F;
+}
+
+bonus_for :: (g: Grade) -> u64 {
+    return match g {
+        .A => 100,
+        .B => 80,
+        .C => 60,
+        .D => 40,
+        .F => 0,
+    };
+}
+
+main :: () -> u64 {
+    scores: [4]Score = [
+        Score { points: 88, bonus: 5 },
+        Score { points: 72, bonus: 3 },
+        Score { points: 59, bonus: 0 },
+        Score { points: 95, bonus: 10 },
+    ];
+    total: u64 = 0;
+    for score in scores {
+        total += bonus_for(grade(score));
+    }
+    // 93->A(100), 75->C(60), 59->F(0), 105->A(100) = 260
+    return total;
+}
+
+test grade_boundaries :: () -> bool {
+    a := grade(Score { points: 90, bonus: 0 });
+    b := grade(Score { points: 79, bonus: 1 });
+    f := grade(Score { points: 59, bonus: 0 });
+    return bonus_for(a) == 100 && bonus_for(b) == 80 && bonus_for(f) == 0;
+}
+
+test every_grade_has_a_bonus :: () -> bool {
+    return bonus_for(.C) == 60 && bonus_for(.D) == 40;
+}

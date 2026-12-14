@@ -1,0 +1,95 @@
+// std.io — process output and whole-file writing. The `print_*`/`eprint_*`
+// procedures are host externals: the interpreter supplies them through its
+// host (writing to the CLI's stdout/stderr writers), and the native backend
+// defines them over the `write` syscall. `write_text` is likewise a host
+// external (fallible: `<path>: <error>` on failure, mirroring `read_text`).
+// Everything else is ordinary Kō built on top.
+//
+// There is deliberately no open-file handle or console-input API here:
+// `read_text` (declared by programs that need files) and `write_text`
+// remain the whole-file services, and programs receive other input as
+// `main` string parameters. Print procedures return void and cannot fail
+// observably; a closed/broken pipe is the host's business, matching how
+// the CLI reports results.
+
+import std.strings;
+
+extern print_text :: (text: string) -> void;
+extern print_bytes :: (bytes: []u8) -> void;
+extern eprint_text :: (text: string) -> void;
+extern eprint_bytes :: (bytes: []u8) -> void;
+
+extern write_text :: (path: string, text: string) -> !void;
+
+print_line :: (text: string) -> void {
+    print_text(text);
+    print_text("\n");
+}
+
+eprint_line :: (text: string) -> void {
+    eprint_text(text);
+    eprint_text("\n");
+}
+
+// Decimal rendering into a fixed 20-byte scratch buffer (u64 max is
+// 18446744073709551615, 20 digits), filled back to front.
+print_u64 :: (value: u64) -> void {
+    digits: []u8 = fill_slice(20, 0);
+    pos: u64 = 20;
+    remaining := value;
+    if remaining == 0 {
+        print_text("0");
+        return;
+    }
+    while remaining > 0 {
+        pos -= 1;
+        digits[pos] = u8(remaining % 10 + '0');
+        remaining /= 10;
+    }
+    print_bytes(digits[pos..20]);
+}
+
+println_u64 :: (value: u64) -> void {
+    print_u64(value);
+    print_text("\n");
+}
+
+// Decimal float rendering: integer part, then up to 10 fractional digits
+// with trailing zeros dropped (72.75 prints "72.75", 3.0 prints "3").
+print_f64 :: (value: f64) -> void {
+    if value < 0.0 {
+        print_text("-");
+        print_f64(-value);
+        return;
+    }
+    whole := u64(value);
+    print_u64(whole);
+    frac := value - f64(whole);
+    if frac == 0.0 {
+        return;
+    }
+    b := strings.init();
+    strings.write_byte(&b, '.');
+    digits: u64 = 0;
+    while frac > 0.0 && digits < 10 {
+        frac *= 10.0;
+        digit := u64(frac);
+        strings.write_byte(&b, u8(digit + '0'));
+        frac -= f64(digit);
+        digits += 1;
+    }
+    print_text(strings.to_string(b));
+}
+
+println_f64 :: (value: f64) -> void {
+    print_f64(value);
+    print_text("\n");
+}
+
+print_bool :: (value: bool) -> void {
+    if value {
+        print_text("true");
+    } else {
+        print_text("false");
+    }
+}

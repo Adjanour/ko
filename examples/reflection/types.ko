@@ -1,0 +1,4 @@
+Player :: struct {
+    health: u64,
+    score: u64,
+}

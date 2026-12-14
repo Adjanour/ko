@@ -1,7 +1,10 @@
 
 # Kō v0 Annotated Grammar
 
-> **Current status:** Parser in progress.
+> **Current status:** Implemented. The tokenizer, parser, semantic checker, and
+> interpreter cover the grammar below, and typed IR lowering covers most of it
+> (see `LANGUAGE.md` §24 for the remaining IR gaps). This document explains the
+> canonical grammar in `GRAMMAR.md`; the EBNF there is the normative listing.
 
 Current declaration and control-flow direction:
 
@@ -118,11 +121,17 @@ program = { declaration }, EOF ;
 declaration = import_decl | named_decl ;
 
 named_decl =
-    IDENTIFIER, "::",
+    [ "private" | "test" ], IDENTIFIER, "::",
     ( struct_expr | enum_expr | procedure | expression, TERM ) ;
 ```
 
-`TERM` means an explicit semicolon. Imports and named expression declarations consume one; procedure, struct and enum definitions are self-delimiting.
+`TERM` means an explicit semicolon. Imports and named expression declarations consume one; procedure, struct and enum definitions are self-delimiting. Standalone semicolons between top-level declarations are ignored.
+
+`private` limits a declaration to its own module, and `test` declares a test procedure; both are contextual identifiers recognized only here, never keywords. Host-implemented procedures use a separate form with an empty body marker:
+
+```ebnf
+extern_decl = "extern", IDENTIFIER, "::", signature, TERM ;
+```
 
 ---
 
@@ -337,10 +346,15 @@ type =
       "!", type
     | "?", type
     | "[", "]", type
+    | "[", expression, "]", type
     | "*", type
     | "[", "*", "many", "]", type
     | path ;
 ```
+
+The fourth alternative is a fixed-size array type such as `[16]u8`: the length
+is a compile-time integer expression, and the length is part of the type's
+identity, unlike a slice.
 
 Read this carefully.
 
@@ -465,6 +479,12 @@ single-item pointer.
 ```
 
 many-item pointer.
+
+```ko
+[16]u8
+```
+
+fixed array of sixteen `u8` elements, stored inline.
 
 The grammar only recognizes these forms.
 
@@ -609,7 +629,7 @@ x := if ready {
 };
 ```
 
-can eventually be legal.
+is legal.
 
 Likewise:
 
@@ -748,8 +768,6 @@ This separation is important:
 
 # 12. Defer
 
-For now:
-
 ```ebnf
 defer_stmt = "defer", expression ;
 ```
@@ -759,6 +777,15 @@ Example:
 ```ko
 defer file.close();
 ```
+
+The deferred expression runs when execution leaves the enclosing block —
+including through `return`, `break`, or `continue` — in reverse registration
+order, and it is evaluated (not captured) at exit. The expression may be a
+statement-form `if` or `match`; like other simple statements, a `defer`
+requires its terminating semicolon. Because a deferred expression runs during
+unwinding, the checker rejects `return`, `break`, `continue`, and `try`
+inside it. Deferred expressions lower into IR on every block exit; a `try`
+failure propagating past one has no IR failure edge yet (see `LANGUAGE.md` §24).
 
 I would keep this narrower than:
 
@@ -877,7 +904,7 @@ while reader.next() |line| {
 }
 ```
 
-and eventually:
+and with a capture:
 
 ```ko
 while reader.read_line() |line| {
@@ -918,7 +945,10 @@ for i in 0..items.len {
 }
 ```
 
-The range is half-open: the start is included and the end is excluded.
+The range is half-open: the start is included and the end is excluded. Array
+and slice loops may take a second binding for the index, element first:
+`for item, index in items { … }` binds `item` to the element and `index`
+(`u64`) to its position. Range loops always take exactly one binding.
 
 ---
 
@@ -1210,6 +1240,7 @@ postfix_expr = primary_expr, { postfix_part } ;
 
 postfix_part =
       ".", IDENTIFIER
+    | ".", "*"
     | "(", [ args ], ")"
     | "[", expression, "]" ;
 ```
@@ -1229,9 +1260,14 @@ primary_expr =
     | "(", expression, ")"
     | enum_literal
     | struct_literal
+    | array_literal
     | if_expr
     | match_expr ;
 ```
+
+`array_literal = "[", [ args ], "]"` constructs a fixed array inline, as in
+`values: [2]u64 = [10, 20];` — but only in a context that expects an array
+type; the expected type is a semantic requirement, not a grammar one.
 
 Examples:
 
@@ -1277,6 +1313,7 @@ postfix_expr = primary_expr, { postfix_part } ;
 
 postfix_part =
       ".", IDENTIFIER
+    | ".", "*"
     | "(", [ args ], ")"
     | "[", expression, "]" ;
 ```
@@ -1565,6 +1602,7 @@ unary_expr = { unary_op }, postfix_expr ;
 unary_op =
       "!"
     | "-"
+    | "&"
     | "try" ;
 ```
 
@@ -1586,6 +1624,14 @@ try read()
 !-value
 ```
 
+```ko
+&count
+```
+
+```ko
+&outer.inner.amount
+```
+
 The parser can conceptually build:
 
 ```text
@@ -1596,33 +1642,18 @@ Not(
 )
 ```
 
-There is currently **no pointer dereference or address-of operator here**.
+Pointer operations have their own deliberate syntax, distinct from the type
+grammar's `*T` and `[*many]T`:
 
-That is deliberate.
-
-Although the type grammar knows:
-
-```ko
-*T
-```
-
-and:
-
-```ko
-[*many]T
-```
-
-we have not yet deliberately specified the source syntax for operations such as:
-
-```text
-take address
-dereference
-pointer arithmetic
-```
-
-The parser should not invent `&x` or `*p` merely because C, Rust, or Zig use them.
-
-That deserves its own language decision.
+- **Address-of** is the prefix operator `&place`, in the same unary family as
+  `!` and `-`. Which places may be addressed — a mutable local, a field chain
+  rooted in one (`&outer.inner.amount`), or an indexed element — is a semantic
+  rule, as is the lifetime rule that activation references must not escape
+  their procedure (`LANGUAGE.md` §19).
+- **Dereference** is the postfix operator `p.*`, parsed with the other postfix
+  parts, not a prefix `*p`. `p.*` reads the pointed-to object, and `p.* = v`
+  writes it. There is deliberately no prefix dereference and no pointer
+  arithmetic; multiplying an index by a stride happens implicitly in indexing.
 
 ---
 
@@ -1669,7 +1700,7 @@ The canonical binding powers, from lowest to highest, are:
 Prefix operators use binding power `70`:
 
 ```text
-! - try
+! - & try
 ```
 
 binds tighter than binary operators.
@@ -1677,7 +1708,7 @@ binds tighter than binary operators.
 Postfix operators use binding power `80`:
 
 ```text
-.x
+.x    .*
 (...)
 [...]
 ```
@@ -1883,8 +1914,8 @@ recursive EBNF. These are the same binding powers specified in `GRAMMAR.md`:
 | 40 | `<`, `>`, `<=`, `>=` | infix | left |
 | 50 | `+`, `-` | infix | left |
 | 60 | `*`, `/`, `%` | infix | left |
-| 70 | `!`, `-`, `try` | prefix | right-to-left nesting |
-| 80 | `.`, `(...)`, `[...]` | postfix | left-to-right chaining |
+| 70 | `!`, `-`, `&`, `try` | prefix | right-to-left nesting |
+| 80 | `.`, `.*`, `(...)`, `[...]` | postfix | left-to-right chaining |
 
 For a Pratt implementation using separate left and right binding powers, a
 left-associative infix operator at precedence `p` uses `(left = p, right =
@@ -1924,9 +1955,9 @@ or                       weakest
 |
 * / %
 |
-! - try
+! - & try
 |
-.x  (...)  [...]         strongest
+.x  .*  (...)  [...]         strongest
 ```
 
 ---

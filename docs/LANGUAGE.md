@@ -1,15 +1,11 @@
 
 # Kō v0 Frontend Language Contract
 
-**Status:** The tokenizer is currently complete next up is the parser.
-**Scope:** current lexer behavior plus planned parser, AST, diagnostics, and syntax-facing semantic invariants
+**Status:** The tokenizer, parser, file-based imports, semantic checker, and interpreter support the subset described here. Compile-time evaluation, generated declarations, target layout, and reflection are available through the prototype build interface. Typed IR covers a subset of checked programs. Native code generation is pending.
+**Scope:** Kō v0 syntax and its semantic and runtime contracts
 
 
-The parser is not implemented yet. Syntax described here is a design contract
-for the future frontend; the tokenizer currently establishes only token kinds,
-boundaries, and progress guarantees.
-
-Any syntax change after this point should be deliberate and justified by an implementation or language-design problem.
+Syntax changes should remain deliberate and justified by an implementation or language-design problem. Where a construct is parsed but its runtime behavior is not implemented, the relevant section records that boundary.
 
 ---
 
@@ -55,7 +51,6 @@ many
 pub
 const
 union
-type
 ```
 
 These are ordinary identifiers. Kō does not reserve words solely for possible
@@ -69,11 +64,11 @@ These are **not keywords**:
 u8 u16 u32 u64
 i8 i16 i32 i64
 f32 f64
-bool
-void
+bool string void type
+none fail
 ```
 
-They participate in ordinary name resolution and refer to builtin types in the predeclared scope.
+The scalar names refer to builtin types. `void` denotes an omitted result and `type` denotes a compile-time type value. `none` and `fail(message)` construct absent and failed values in the contexts described in `15. These spellings are contextual identifiers rather than reserved keywords.
 
 ### Identifiers
 
@@ -101,6 +96,10 @@ must be followed by at least one digit. Like Zig, the tokenizer preserves a
 broad number-like span as `NUMBER`; the parser or literal-decoding stage
 validates these spelling rules and reports malformed numbers.
 
+A character literal denotes one Unicode scalar value. Its code point is an
+untyped integer constant, so `'A'` fits in a `u8` and `'λ'` fits in a `u32`.
+Character escapes include `'\n'`, `'\x2a'`, and `'\u{3bb}'`.
+
 Examples:
 
 ```ko
@@ -122,7 +121,7 @@ Examples:
 ```text
 +  -  *  /  %
 == != < > <= >=
-&& || !
+&& || ! |
 = += -= *= /=
 |>
 ->
@@ -143,7 +142,7 @@ types, and procedures, and `:=` for inferred local variables.
 
 ### Trivia
 
-Whitespace and comments are discarded by the lexer except where a newline may produce `TERM`.
+Whitespace and comments are discarded by the lexer. An initial UTF-8 byte order mark is skipped.
 
 ```ko
 // line comment
@@ -153,8 +152,7 @@ Whitespace and comments are discarded by the lexer except where a newline may pr
 /* outer /* nested */ outer */
 ```
 
-Block comments nest. An unterminated block comment is invalid. Comments emit no
-tokens, but newlines inside comments still participate in `TERM` insertion.
+Block comments nest. An unterminated block comment is invalid.
 
 ### Lexer policy
 
@@ -174,38 +172,18 @@ Examples:
 
 ## 2. Statement termination
 
-Kō permits both explicit semicolons and significant newlines.
+Newlines are whitespace. A semicolon terminates an import, a named constant
+initializer, a local declaration, an assignment, a deferred expression, a
+return, a loop transfer, or an expression statement.
 
-```text
-TERM ::= ";" | inserted-newline
+```ebnf
+TERM ::= ";"
 ```
 
-A newline becomes `TERM` when the previous significant token can legally terminate an expression or statement.
-
-Initial v0 terminators include:
-
-```text
-IDENT
-NUMBER STRING CHAR
-true false
-)
-]
-}
-return
-break
-continue
-```
-
-The parser may ignore a `TERM` immediately before:
-
-```text
-}
-)
-]
-EOF
-```
-
-The rule must remain deterministic and lexer-driven.
+The top-level parser ignores standalone semicolons. A procedure, struct, or
+enum declaration ends at its closing brace. A value-producing block can end
+with an expression whose value becomes the block's result. This tail
+expression ends at the closing brace.
 
 ---
 
@@ -216,26 +194,40 @@ type ::=
       "!" type
     | "?" type
     | "[" "]" type
+    | "[" expression "]" type
     | "*" type
     | "[" "*" "many" "]" type
     | path
+    | path "(" args? ")"
 ```
 
 Examples:
 
 ```ko
 u64
-mem.Allocator
+math.Point
 
 []u8
 [][]u8
+[16]u8
 
 ?[]u8
 !?[]u8
 
 *Stats
 [*many]u8
+PairOf(u64)
 ```
+
+The call form evaluates a type-producing procedure at compile time. The
+prototype supports an entire computed annotation in a local, procedure
+parameter, procedure return, or record field. Written optional and fallible
+forms compose as described below, subject to the checker's supported type
+combinations.
+
+An array length is a compile-time integer from zero through the maximum `u32`.
+The expression can refer to module-scope constants. A bare length literal uses
+decimal notation, with an underscore allowed between adjacent digits.
 
 ### Type meanings
 
@@ -254,12 +246,18 @@ Pointer arithmetic is not permitted.
 Slice containing a reference to contiguous elements together with a known length.
 
 ```ko
+[N]T
+```
+
+Fixed-size array of `N` elements stored inline. The length is part of the type.
+
+```ko
 [*many]T
 ```
 
 Many-item pointer.
 
-The value carries no length. Indexing and pointer arithmetic may therefore rely on validity guarantees supplied externally.
+The value carries no length. Indexing relies on validity guarantees supplied externally. General pointer arithmetic is outside the supported subset.
 
 This form is intentionally more verbose than ordinary pointers because it represents a loss of bounds information.
 
@@ -294,22 +292,83 @@ declaration   ::=
       import_decl
     | named_decl
 
-import_decl   ::= "import" path
+import_decl   ::= "import" path TERM
 
 path          ::= IDENT ( "." IDENT )*
 
-named_decl    ::= IDENT "::"
-                  ( "struct" "{" field_list? "}"
-                  | "enum" "{" variant_list? "}"
-                  | "(" param_list? ")" ( "->" type )? block
-                  | expression )
+named_decl    ::= ( "private" | "test" )? IDENT "::"
+                  ( struct_expr | enum_expr | procedure | expression TERM )
+                | "extern" IDENT "::" signature TERM
 ```
 
-Example:
+### Imports and file scope
 
 ```ko
-import std.io
+import lib.math;
+
+main :: () -> u64 {
+    return math.double(21);
+}
 ```
+
+The directory containing the entry file is the import root. A dotted path
+maps to one file with a `.ko` extension, so `lib.math` resolves to
+`lib/math.ko` relative to that root. The last path segment is the local
+qualifier. An import makes the target file's top-level declarations available
+through that qualifier. It does not inject names into the importing scope or
+re-export the target's imports. Top-level declarations are visible to direct
+importers unless prefixed by `private`. Private declarations are visible
+throughout their own module, including its generated files. `private` remains
+an ordinary identifier outside that declaration position.
+
+Unqualified top-level names resolve in their own file. A lexical value with
+the same name as an import qualifier takes precedence in expressions.
+Qualified procedure calls, constants, type annotations, and record literals
+use `module.member`. Duplicate import qualifiers in one file are errors.
+Canonical file paths identify modules, so a shared dependency is loaded once.
+A cycle reports the closing import and the chain of files in the cycle.
+
+The file-based run, check, IR, and two-input build commands load imports.
+`ko check main.ko` checks the entire graph and reports diagnostics without
+executing `main`. The AST command prints one file's syntax. The legacy
+three-input build command still accepts separate declarations and runtime
+files as one module.
+
+A compilation can bind a dependency name to an explicit entry file.
+For example, `--dep data=lib/data.ko` makes `import data;` load `lib/data.ko`
+and `import data.decimal;` load `lib/decimal.ko`. A dependency's ordinary
+relative imports resolve from its entry file's directory. A canonical file
+cannot enter the same compilation through two incompatible roots.
+
+A project can also declare its normal dependencies in a `ko.deps` file beside
+the entry file, one `name=path` binding per line (`#` comments and blank lines
+are ignored; paths are relative to the entry file's directory). The run, test,
+check, IR, and graph build commands discover it automatically, and an explicit
+`--dep` binding overrides a manifest entry with the same name. This is the
+ordinary workflow for multi-file projects; `--dep` remains for ad-hoc roots.
+
+There is deliberately **no package manager**: no registry, no downloading, no
+version resolution, no lockfile generation. A dependency is a directory of
+source files the programmer copied (vendored) into the project and bound by
+path in `ko.deps`; updating it means updating those files deliberately.
+Automating transitive dependency resolution automates dependency hell, and a
+dependency is a liability the depending programmer owns. The counterweight is
+a standard library shipped with the compiler (`std.*`, embedded in the
+compiler binary and resolved automatically — `import std.mem;` needs no
+binding; an explicit `std` dependency root, when declared, overrides the
+embedded copy; see §20), so most programs need no third-party code at all.
+
+### Access and tests
+
+Odin's public-by-default packages inspired Kō's access policy. Kō uses the
+contextual prefix `private`. There is no `pub` modifier. Exposed declarations
+stay concise, and authors mark implementation details explicitly to keep
+them out of importers' scopes.
+
+`test name :: () -> bool { ... }` declares a private, zero-argument test.
+Tests may also return `!bool` to report a failure message. `ko test main.ko`
+checks the graph and runs its tests, including those in imported libraries,
+without invoking `main`. A test passes when it returns `true`.
 
 ---
 
@@ -319,14 +378,14 @@ import std.io
 directive ::= "#" IDENT ( "(" args ")" )?
 ```
 
-Directives are syntactically recognized in v0 even if only a small subset is semantically implemented.
+Directives are recognized after a struct or enum keyword and before a struct
+field. Layout directives such as `repr(C)` have no implemented meaning yet.
 
 Example:
 
 ```ko
-#repr(C)
-struct Header {
-    ...
+Header :: struct #repr(C) {
+    kind: u8,
 }
 ```
 
@@ -359,7 +418,7 @@ enum_expr ::= "enum" directive* "{" variant_list? "}"
 
 variant_list ::= variant ( "," variant )* ","?
 
-variant ::= IDENT ( "(" field_list ")" )?
+variant ::= IDENT ( "(" param_list ")" )?
 ```
 
 Example:
@@ -377,7 +436,9 @@ Row :: enum {
 ## 7. Procedures
 
 ```ebnf
-procedure ::= "(" param_list? ")" ( "->" type )? block
+procedure ::= signature block
+
+signature ::= "(" param_list? ")" ( "->" type )?
 
 param_list ::= param ( "," param )* ","?
 
@@ -385,6 +446,13 @@ param ::= IDENT ":" type
 ```
 
 If the return type is omitted, it is `void`.
+The current grammar has one return type and one return expression. Procedures do not yet return tuples or multiple independent values. Use a named struct when a procedure needs to return related values together.
+
+An `extern` declaration supplies a signature for a runtime host function.
+The host resolves it by name. The command-line interpreter provides
+`read_text(path: string) -> !string` for reading file bytes. Extern declarations
+cannot run during constant evaluation. Pass string arguments to the entry
+procedure after `--`, as in `ko main.ko -- input.txt`.
 
 Examples:
 
@@ -407,7 +475,9 @@ read :: () -> !?[]u8 {
 ## 8. Blocks and statements
 
 ```ebnf
-block ::= "{" ( statement | TERM )* "}"
+block ::= "{" statement* "}"
+
+value_block ::= "{" statement* expression? "}"
 
 statement ::=
       inferred_decl
@@ -420,39 +490,41 @@ statement ::=
     | for_stmt
     | expr_stmt
 
-inferred_decl ::= IDENT ":=" expression
+inferred_decl ::= IDENT ":=" expression TERM
 
-typed_decl ::= IDENT ":" type "=" expression
+typed_decl ::= IDENT ":" type "=" expression TERM
 
-assign_stmt ::= postfix assign_op expression
+assign_stmt ::= postfix assign_op expression TERM
 
-defer_stmt ::= "defer" statement
+assign_op ::= "=" | "+=" | "-=" | "*=" | "/="
 
-return_stmt ::= "return" expression?
+defer_stmt ::= "defer" expression TERM
 
-flow_stmt ::= "continue" | "break"
+return_stmt ::= "return" expression? TERM
 
-expr_stmt ::= expression
+flow_stmt ::= ( "continue" | "break" ) TERM
+
+expr_stmt ::= expression TERM | if_expr | match_expr
 ```
 
 Examples:
 
 ```ko
-count := 0
+count := 0;
 
-total: u64 = 0
+total: u64 = 0;
 
-GLOB_DATA :: "sleep"
+GLOB_DATA :: "sleep";
 
 parse_row :: (line: []u8) -> Row {
-    return .Corrupt
+    return .Corrupt;
 }
 
-count += 1
+count += 1;
 
-defer file.close()
+defer file.close();
 
-return value
+return value;
 ```
 
 Variables must be initialized when declared.
@@ -472,11 +544,15 @@ the [Jai Primer](https://github.com/BSVino/JaiPrimer/blob/master/JaiPrimer.md).
 Local variables are mutable by default:
 
 ```ko
-x := value
-x = next_value
+x := value;
+x = next_value;
 ```
 
 Named declarations created with `::` are constants and cannot be reassigned.
+
+A deferred expression runs when execution leaves its enclosing block,
+including through `return`, `break`, or `continue`. A block runs its registered
+expressions in reverse order. Each expression is evaluated at exit.
 
 ---
 
@@ -494,7 +570,7 @@ Example:
 
 ```ko
 while reader.read_line() |line| {
-    process(line)
+    process(line);
 }
 ```
 
@@ -510,15 +586,15 @@ The loop terminates when the optional is empty.
 
 ```ebnf
 if_expr ::=
-    "if" expression capture? block
-    ( "else" ( if_expr | block ) )?
+    "if" expression capture? value_block
+    ( "else" ( if_expr | value_block ) )?
 ```
 
 Examples:
 
 ```ko
 if ready {
-    run()
+    run();
 }
 ```
 
@@ -526,9 +602,9 @@ and:
 
 ```ko
 if find_user(id) |user| {
-    use(user)
+    use(user);
 } else {
-    fallback()
+    fallback();
 }
 ```
 
@@ -536,6 +612,10 @@ Without a capture, the condition must be boolean. With a capture, the
 condition must produce `?T`; the binding has type `T` and exists only in the
 successful block. Error values are handled by `try` or `or`, not by conditional
 capture.
+
+An `if` used as a value requires an `else` branch. A branch that reaches the
+end must yield a compatible value. A branch that returns from the procedure
+can omit a tail value.
 
 ---
 
@@ -549,15 +629,19 @@ for_pattern ::= IDENT ( "," IDENT )*
 
 ```ko
 for item in items {
-    process(item)
+    process(item);
 }
 
 for i in 0..items.len {
-    process(items[i])
+    process(items[i]);
 }
 ```
 
 `a..b` is a half-open range: it contains `a` and excludes `b`.
+A range loop takes one binding, the current integer. Array and slice loops
+take one binding (the current element), or two: `for element, index in items`
+binds the element first and its `u64` index second. There is no index-first
+form and no two-binding range form; use a separate counter if you need one.
 
 ---
 
@@ -573,7 +657,7 @@ match_arm ::=
     pattern
     ( "if" expression )?
     "=>"
-    ( block | expression )
+    ( value_block | expression )
 ```
 
 Example:
@@ -586,7 +670,9 @@ match row {
 }
 ```
 
-Matches over closed sum types must be exhaustive.
+The checker supports matches over closed enums and requires them to be
+exhaustive. Guards constrain when an arm matches, so a guarded arm alone
+does not cover its pattern.
 
 ---
 
@@ -596,8 +682,9 @@ Matches over closed sum types must be exhaustive.
 pattern ::=
       "_"
     | literal
+    | "-" NUMBER
     | IDENT
-    | "." IDENT ( "(" pattern_list ")" )?
+    | "." IDENT ( "(" pattern_list? ")" )?
 
 pattern_list ::= pattern ( "," pattern )* ","?
 ```
@@ -624,7 +711,7 @@ This avoids ambiguity between bindings and variant names.
 ```ebnf
 expression ::= pipe ( "or" fallback )?
 
-fallback ::= return_stmt | flow_stmt | block | expression
+fallback ::= "return" expression? | "continue" | "break" | value_block | pipe
 
 pipe ::= range ( "|>" pipe_target )*
 
@@ -634,12 +721,13 @@ pipe_target ::= postfix
 
 binary ::= unary ( bin_op unary )*
 
-unary ::= ( "!" | "-" | "try" )* postfix
+unary ::= ( "!" | "-" | "&" | "try" )* postfix
 
 postfix ::=
     primary
     (
         "." IDENT
+      | "." "*"
       | "(" args? ")"
       | "[" expression "]"
     )*
@@ -650,35 +738,46 @@ primary ::=
     | "(" expression ")"
     | enum_lit
     | struct_lit
+    | array_lit
     | if_expr
     | match_expr
 
-enum_lit ::= "." IDENT ( "(" args? ")" )?
+enum_lit ::= "." IDENT
+array_lit ::= "[" args? "]"
 
 args ::= expression ( "," expression )* ","?
 
 literal ::= NUMBER | STRING | CHAR | "true" | "false"
 ```
 
+A pipeline supplies its left-hand value as the target call's first argument.
+`value |> f(other)` calls `f(value, other)`, and `value |> f` calls `f(value)`.
+The input is evaluated once before the explicit arguments.
+
+A variant with payload is a call on an enum literal, such as `.Valid(id, amount)`.
+An expected enum type supplies the variant's type. Condition and iterable
+headers reserve an unparenthesized `{` for the following block. Parentheses
+allow a struct literal inside those expressions.
+
 ---
 
 ## 13. Operator precedence
 
-All binary operators are left-associative.
-
 From lowest to highest:
 
-| Level   | Operators              |    |   |
-| ------- | ---------------------- | -- | - |
-| 1       | `                      | >` |   |
-| 2       | `                      |    | ` |
-| 3       | `&&`                   |    |   |
-| 4       | `== !=`                |    |   |
-| 5       | `< > <= >=`            |    |   |
-| 6       | `+ -`                  |    |   |
-| 7       | `* / %`                |    |   |
-| unary   | `! - try`              |    |   |
-| postfix | `.x`, `(...)`, `[...]` |    |   |
+| Level | Operators | Associativity |
+| --- | --- | --- |
+| Recovery | `or` | One per unparenthesized expression |
+| Pipeline | `\|>` | Left |
+| Range | `..` | One per unparenthesized range expression |
+| Boolean OR | `\|\|` | Left |
+| Boolean AND | `&&` | Left |
+| Equality | `== !=` | Left |
+| Comparison | `< > <= >=` | Left |
+| Addition | `+ -` | Left |
+| Multiplication | `* / %` | Left |
+| Unary | `! - try` | Right |
+| Postfix | `.x`, `(...)`, `[...]` | Left |
 
 Examples:
 
@@ -744,10 +843,16 @@ Fallible values use:
 !T
 ```
 
+In an optional context, `none` constructs an absent value. An expression
+checked against `?T` or `!T` can supply a value of `T`, which becomes a present
+or successful result. For `!?T`, `none` is a successful absence.
+In a fallible context, `fail(message)` constructs a failure with a string
+message. `try` propagates that failure to the caller.
+
 `try` propagates the error:
 
 ```ko
-file := try io.open(path)
+file := try io.open(path);
 ```
 
 Conceptually:
@@ -765,7 +870,7 @@ on success, otherwise the enclosing function returns the error.
 Example:
 
 ```ko
-id := u64.parse(text) or return .Invalid
+id := parse_id(text) or return fail("invalid id");
 ```
 
 The left-hand side must be a fallible expression.
@@ -847,14 +952,24 @@ Their type is resolved from context when possible.
 Examples:
 
 ```ko
-x: u64 = 1
+x: u64 = 1;
 amount < 0
-stats.total += 1
+stats.total += 1;
 ```
 
 Implicit numeric conversion must never silently discard information.
 
 Lossy or narrowing conversions require explicit conversion APIs.
+
+Decimal floating-point literals round to the binary format required by their
+context. A decimal literal without a concrete type context defaults to `f64`.
+An untyped integer can become `f32` or `f64` implicitly when its value is exactly
+representable. Arithmetic on concrete float values uses their declared precision.
+
+An explicit numeric conversion uses `T(value)`, for example `u8(count)` or
+`f32(total)`. Integer destinations check range after truncating a finite
+floating-point input toward zero. Float destinations round to their declared
+precision and reject conversions that turn a finite input into infinity.
 
 ---
 
@@ -874,52 +989,217 @@ The exact spelling of explicit wrapping arithmetic may remain outside the initia
 
 ## 19. Memory-facing frontend rules
 
-The frontend recognizes three major reference-like forms:
+| Type | Meaning |
+| --- | --- |
+| `[N]T` | Owns `N` contiguous elements. The length is part of the type. |
+| `[]T` | Refers to contiguous elements and carries their length. |
+| `*T` | Points to one object. |
+| `[*many]T` | Points to contiguous elements. The value carries no length. |
 
 ```ko
-*T
-[]T
-[*many]T
-```
-
-They intentionally preserve different amounts of information.
-
-```text
-*T        one object
-[]T       contiguous values + known length
-[*many]T  contiguous values + unknown length
-```
-
-The language should prefer slices where bounds are known.
-
-Many-item pointers exist for low-level work such as runtime implementation and FFI and should remain uncommon in ordinary application code.
-
----
-
-## 20. Arena syntax
-
-`arena` is **not part of the frozen v0 frontend grammar**.
-
-Previous forms such as:
-
-```ko
-arena as a {
-    ...
+sum :: (values: []u64) -> u64 {
+    total := u64(0);
+    for value in values {
+        total += value;
+    }
+    return total;
 }
 ```
 
-remain design experiments.
+An array literal takes its element type and length from its context. In
+`samples: [3]u64 = [10, 20, 30];` exactly three elements are required.
+Array assignment copies the array value. Arrays support `.len` and checked
+indexing. A range index on a mutable local array creates a slice that shares
+its storage. For example, `samples[0..2]` views the first two elements of
+`samples`. Writes through the slice are visible through the array, and
+assigning a new array value to `samples` updates what existing views see.
+An ordinary copy of `samples` owns its own elements.
 
-Allocator and arena behavior should initially be expressed through ordinary library values and `defer`.
+Each execution of a local declaration starts with its own storage. Array
+slicing currently requires a local variable as its base. The lifetime rules for
+references into local storage are defined below under "Lifetimes and
+allocation".
 
-Example:
+Indexing a slice or string with `start..end` yields a view of the same type.
+The bounds are half-open and must satisfy `0 <= start <= end <= value.len`.
+String indices and bounds count bytes.
+
+`string` and `[]u8` are distinct types on purpose. A `string` is an immutable
+byte view (conceptually text); a `[]u8` is a mutable backing buffer. They are
+not convertible implicitly: producing one from the other is an explicit copy
+(`lowercase` preserves its input type; copying bytes into a fresh slice is
+written out, e.g. in `std.mem.dup_bytes`). Building text mutably belongs to
+`std.strings.Builder`, which owns a `[]u8` buffer and freezes it into a
+`string` view with the `bytes_to_string(bytes)` builtin — a view, not a copy,
+so the builder must not be mutated after freezing. String values themselves
+never mutate, and a builder is never silently aliased as a string.
+
+`fill_slice(count, initial)` constructs writable storage using an expected
+slice type. In `rows: []u64 = fill_slice(count, 0);`, the annotation supplies
+the element type. The interpreter allocates storage in the execution arena
+and initializes each element with the supplied value. Slice elements can
+be assigned, and subviews share the same backing storage. Slices published
+as compile-time constants are read-only, including through subviews.
+Strings are also read-only.
+
+Many-item pointers are intended for low-level interfaces such as FFI. To cross
+the boundary between a slice and a many-item pointer, write the expected result
+type explicitly. Both views refer to the same storage.
 
 ```ko
-arena := mem.Arena.init()
-defer arena.free()
+samples: []u64 = fill_slice(4, 0);
+data: [*many]u64 = raw_data(samples);
+data[1] = 42;
+first_two: []u64 = slice_from_parts(data, 2);
 ```
 
-A dedicated lexical arena construct may be reconsidered only after implementation experience demonstrates a concrete benefit.
+`trim(text)` and `lowercase(text)` are ASCII text builtins over a `string`
+or `[]u8`, returning the same type as their argument. `trim` removes leading
+and trailing space, tab, newline, and carriage-return bytes and returns a
+view of the input; `lowercase` maps `A`–`Z` to `a`–`z` into fresh storage,
+leaving the input untouched. Both compose in pipelines:
+
+```ko
+normalized := vendor |> trim |> lowercase;
+```
+
+Like every builtin, they are pipelinable: `|>` supplies the first argument,
+so `values |> raw_data`, `data |> slice_from_parts(2)`, `3 |> fill_slice(0)`,
+and `"msg" |> fail` all work, provided the context the builtin needs (an
+expected slice, many-pointer, or fallible type, or a compile-time type
+context for `record_type_of`/`layout_size`/`optional_type`) is present.
+Numeric casts pipeline the same way (`value |> u64`).
+
+`slice_from_parts` requires a length and the same element type as the pointer.
+The interpreter checks that the requested length fits the backing storage it
+tracks and preserves its read-only status. Raw addresses from a foreign host
+report that pointer access is unavailable. General pointer arithmetic is outside
+the executable grammar.
+
+For a single-object pointer `*T`, `&local` takes the address of a mutable local
+variable with a matching `*T` as its expected type. For example,
+`address: *u64 = &count;` points to `count`. `address.*` reads the current value
+of `count`, and `address.* = 42;` updates it. `&record.field` (including nested
+field chains such as `&outer.inner.amount`) takes the address of a field of a
+mutable local record. `&items[i]` takes the address of an
+element of a slice, a many-item pointer backed by interpreter storage, or a
+mutable local array. The address operation checks the index and preserves any
+read-only status of the storage. A dereference can be read or assigned as a
+whole object. Address-of currently excludes whole fixed arrays and array-valued
+fields or elements.
+
+### Lifetimes and allocation
+
+References into a local variable's own storage — `&local`, `&local.field`, a
+view of a local array, and elements of such views — are *activation references*.
+Their storage lives until the declaring procedure returns. In the interpreter
+the storage belongs to the caller-supplied execution arena; a native backend
+allocates it in the activation frame. An activation reference may be borrowed
+as a call argument and read or written locally, but it must not escape its
+procedure: the checker rejects returning it, storing it into a record field,
+enum payload, or array or slice element, storing it through another pointer,
+field, or index, or filling a slice with it. References derived from procedure
+parameters are not activation references; their storage belongs to the caller.
+
+Storage created by `fill_slice` is caller-controlled allocation: it lives in
+the execution arena the caller supplies, may be returned and stored freely, and
+the caller controls its lifetime by controlling the arena that backs a run.
+Slices and many-item pointers obtained from it share that lifetime. Foreign
+addresses with no interpreter backing have no storage lifetime in the frontend;
+a native backend or foreign host owns them.
+
+Pointers are non-null by construction: there is no null/nil pointer literal,
+and a `*T` value arises only from `&…`, from copying a valid pointer, or from
+a foreign declaration. Absence of a pointer is spelled `?*T` (`none`, captured
+with `if p |q|`), never a null `*T`. This is a deliberate trade: requiring
+initializers everywhere (there are no uninitialized declarations) already
+commits Kō to explicit initialization, and in exchange the common invalid
+addresses in programs — out-of-bounds indexing, bad subslices, arithmetic
+overflow — are checked operations, while the remaining unchecked forms
+(`[*many]T` indexing) are visibly marked at the type. Procedures that return
+pointers should return `?*T` or `!*T` when failure is possible, so validity
+travels with the value instead of being a convention about null.
+
+---
+
+## 20. Arena allocation (`std.mem`)
+
+`arena` is **not part of the frozen v0 frontend grammar**, and no lexical
+arena construct is planned: allocation lifetime is a library concern,
+expressed with ordinary values and `defer`. Previous forms such as
+`arena as a { ... }` remain design experiments.
+
+The standard library module `std.mem` (embedded in the compiler from
+`src/std/mem.ko`, resolvable as `import std.mem;` with no binding; see
+§Imports) provides a byte arena built on a
+single `fill_slice` buffer — a grouped-element allocation: one backing
+buffer, bump allocation from it, whole-buffer lifetime.
+
+```ko
+import std.mem;
+
+Arena :: struct { buffer: []u8, offset: u64, peak: u64 }
+
+init :: (capacity: u64) -> Arena
+alloc_bytes :: (arena: *Arena, size: u64, align: u64) -> ?[]u8
+dup_bytes :: (arena: *Arena, source: []u8) -> ?[]u8
+reset :: (arena: *Arena) -> void
+free :: (arena: *Arena) -> void
+used :: (arena: Arena) -> u64
+capacity :: (arena: Arena) -> u64
+remaining :: (arena: Arena) -> u64
+peak_used :: (arena: Arena) -> u64
+```
+
+`alloc_bytes` aligns the bump offset up to `align` (any value ≥ 1; `0` is
+rejected as `none`), and returns `none` when the request does not fit —
+exhaustion is an ordinary absent value, not a trap. `dup_bytes` copies into
+arena storage. `reset` rewinds the offset to zero; every allocation made
+before the reset is invalidated at that moment (later allocations reuse the
+same bytes). `free` empties the arena (`offset` and capacity become zero):
+in v0 the backing buffer belongs to the caller-supplied execution arena, so
+`free` releases nothing to the operating system — actual reclamation happens
+when that arena is reset or destroyed, which is the grouped-lifetime point.
+`peak` is a retained high-water statistic across resets.
+
+```ko
+arena := mem.init(4096);
+defer mem.free(&arena);
+names := mem.alloc_bytes(&arena, 64, 8);
+```
+
+The arena is passed explicitly as `*Arena`; procedures copy it out, mutate
+the copy, and write it back through the pointer (field assignment through a
+dereferenced parameter is not an assignment target — see §19). There is no
+implicit context object in v0: interception of a library's allocation is
+achieved by the caller choosing which arena to hand it, and by the
+interpreter/global arena the caller supplies to a run. If a future standard
+library needs interceptable ambient services (allocator, logger, RNG) across
+foreign boundaries, that must be a fixed-layout implicit parameter decided
+in the language, not a library convention — and not adopted merely to save
+parameter passing.
+
+Typed allocation (`alloc` of `[]T` for arbitrary `T` from arena bytes) is
+not part of v0: it would require reinterpreting byte storage at another
+element type, which the language deliberately does not offer. `fill_slice`
+remains the typed allocation primitive, backed by the execution arena.
+Implementations may later fast-path bulk zero initialization over
+commit-on-demand arena pages, where zeroed pages make the fill nearly free.
+
+Process output lives in `std.io`: the host externals `print_text`,
+`print_bytes`, `eprint_text`, and `eprint_bytes` (interpreter host writes to
+the CLI's stdout/stderr writers; the native backend defines them over
+`write(2)`) plus ordinary procedures built on them (`print_line`,
+`println_u64`, `print_bool`, …). Output procedures return `void` and cannot
+fail observably. There is no file-writing or console-input API in v0:
+`read_text` remains the one file service, declared by the programs that
+need it, and input arrives as `main` string parameters. `std.strings`
+provides the mutable `Builder` described under strings above plus `split`,
+`lines`, `index_of`/`contains`, and `parse_u64`/`parse_f64`; `std.sort`
+provides in-place `sort_u64` and `binary_search_u64`. All are embedded like
+`std.mem`. `!void` is a valid result type (fallible unit), so procedures
+such as `write_text` can propagate failure with `try` in tail position:
+`return try write_text(path, text);`.
 
 ---
 
@@ -1011,16 +1291,93 @@ Semantic analysis later validates whether the left-hand side is actually mutable
 
 ---
 
-## 24. Explicitly deferred from v0 frontend design
+## 24. Compile-time types and generation
+
+A procedure parameter or result annotated `type` carries a compile-time type
+value. Scalar and record type names can be used as type values. A named
+declaration can alias the result of a type-producing procedure. A procedure
+with a type parameter or result can be called during checking.
+
+```ko
+PairOf :: (T: type) -> type {
+    return record_type_of("first", T, "second", T);
+}
+
+Bounds :: struct { endpoints: PairOf(u64) }
+Endpoints :: PairOf(u64);
+
+main :: () -> u64 {
+    pair := Endpoints { first: 20, second: 22 };
+    return pair.first + pair.second;
+}
+```
+
+- `optional_type(T)` constructs the same optional type as `?T`.
+- `record_type_of(name, T, ...)` accepts one or more ordered field name and
+  type pairs. Its fields can be scalar or record types. Names must be distinct
+  identifiers. The constructor expression and the ordered field names and
+  type identities determine the resulting type. A type alias preserves that
+  identity. A written record declaration has its own nominal identity.
+- `layout_size("Name")` queries a type's target size while evaluating a
+  computed field. A dependency on an unfinished enclosing layout is a
+  compile-time error. Signature dependencies are checked separately from
+  procedure bodies, including cycle detection.
+
+`ko build declarations.ko build.ko main.ko` checks the declarations and
+executes the optional zero-argument, void `build` procedure. It then calls
+`type_decl_checked(id: u64, count: u64)` for named records and
+`enum_decl_checked(id: u64, count: u64)` for named enums when those handlers
+are defined. Handlers can inspect target layout and call `emit_source(source)`
+to submit complete module-scope declarations. The compiler parses and checks
+the submissions, dispatches events for newly declared nominal types, and
+checks and interprets the final `main`. Anonymous computed records appear in
+reflection without a declaration event of their own.
+
+`ko build --emit-ir` performs those build steps and lowers the runtime
+procedures reachable from `main`. It reports unsupported operations when a
+checked program uses features outside the current IR subset. Slice construction,
+indexing, element assignment, slicing, and iteration are represented in IR.
+Deferred expressions lower onto each exit from their enclosing block: fallthrough,
+`return`, `break`, `continue`, and `try` failure (which branches through a
+cleanup block that runs the pending defers innermost-first before returning
+the failure). The return value is computed before the deferred expressions
+run. This command emits textual IR.
+
+The lowered IR is also executable. Following the design Jai uses for its
+bytecode — an intermediate representation that runs during compilation rather
+than only describing the final program — `src/ir_interpreter.zig` executes a
+lowered module directly (calls, control flow, aggregates, slices, and pointers
+included), independently of the AST interpreter. Compile-time evaluation runs
+on it end to end: named constants, annotation calls, and array lengths are
+lowered as synthetic wrapper procedures and executed through the IR, with
+compile-time builtins (`record_type_of`, `layout_size`, `optional_type`)
+executed through the checker's preparation services; metaprogram `build`
+procedures and checked-type handlers likewise dispatch through lowered IR.
+There is no tree-walking fallback in compile-time evaluation. The AST
+interpreter remains the reference for ordinary runtime execution and for
+differential testing. The native backend plan — staged LLVM IR text emitter
+first (compiled via the pinned `zig cc`), then a direct x86-64 backend, with
+the manual arena-based memory model — is designed in `BACKEND_DESIGN.md`.
+
+For a file graph, use `ko build main.ko build.ko`. The zero-argument build
+procedure emits into the entry module. Source submitted from a checked-type
+handler goes into the module that owns the corresponding declaration.
+Generated files use that module's existing import bindings and cannot
+declare new imports. A generated-code diagnostic points to the fragment and
+to the call that emitted it.
+
+See [the type-system design](TYPE_SYSTEM_DESIGN.md) for compiler interfaces,
+limits, and examples.
+
+## 25. Deferred features
 
 The following must not block the first frontend implementation:
 
 ```text
-generics
+general generic specialization
 macros
 operator overloading
 classes/inheritance
-compile-time execution
 region/lifetime checking
 arena escape analysis
 full unsafe-block semantics
@@ -1032,7 +1389,7 @@ They may be revisited only when concrete language programs demonstrate the need.
 
 ---
 
-## 25. Frontend implementation order
+## 26. Frontend implementation order
 
 The contract should be implemented in this order:
 

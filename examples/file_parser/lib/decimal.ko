@@ -1,0 +1,24 @@
+parse :: (text: string) -> !u64 {
+    if text.len == 0 { return fail("empty decimal row"); }
+    limit := text.len;
+    if text[limit - 1] == '\r' { limit -= 1; }
+    if limit == 0 { return fail("empty decimal row"); }
+
+    value: u64 = 0;
+    for index in 0..limit {
+        byte := text[index];
+        if byte < '0' { return fail("expected a decimal digit"); }
+        if byte > '9' { return fail("expected a decimal digit"); }
+        digit := u64(byte - '0');
+        if value > (18446744073709551615 - digit) / 10 {
+            return fail("decimal row exceeds u64");
+        }
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+test checks_overflow :: () -> bool {
+    value := parse("18446744073709551616") or return true;
+    return false;
+}

@@ -1,0 +1,172 @@
+// CSV report summarizer: reads rows of `id,amount,vendor`, validates and
+// normalizes them, prints a count report, and packs the counts into its
+// return value as well (valid * 1_000_000 + incomplete * 1_000 + corrupt).
+//
+// The reusable pieces a stdlib would provide now live in the embedded
+// standard library: std.strings splits lines/fields and parses numbers,
+// the trim/lowercase builtins normalize vendors, std.io prints the report.
+// `summarize` is the pure core; main is thin I/O around it.
+
+import std.io;
+import std.strings;
+
+extern read_text :: (path: string) -> !string;
+
+MAX_ROWS :: 10_000;
+MIN_AMOUNT :: 0.0;
+
+Stats :: struct {
+    valid: u64,
+    incomplete: u64,
+    corrupt: u64,
+    total: f64,
+}
+
+Row :: enum {
+    Valid(id: u64, amount: f64, vendor: []u8),
+    Incomplete(reason: []u8),
+    Corrupt,
+}
+
+Report :: struct {
+    stats: Stats,
+    accepted: []Row,
+}
+
+normalize_vendor :: (vendor: string) -> []u8 {
+    normalized := vendor |> trim |> lowercase;
+    out: []u8 = fill_slice(normalized.len, 0);
+    for index in 0..normalized.len {
+        out[index] = normalized[index];
+    }
+    return out;
+}
+
+parse_row :: (line: string) -> Row {
+    parts := strings.split(line, ',');
+
+    if parts.len != 3 {
+        return .Corrupt;
+    }
+
+    id := strings.parse_u64(parts[0])
+        or return .Incomplete("invalid id");
+
+    amount := strings.parse_f64(parts[1])
+        or return .Incomplete("invalid amount");
+
+    if amount < MIN_AMOUNT {
+        return .Incomplete("negative amount");
+    }
+
+    vendor := normalize_vendor(parts[2]);
+
+    if vendor.len == 0 {
+        return .Incomplete("missing vendor");
+    }
+    if vendor[0] == '#' {
+        return .Incomplete("reserved vendor prefix");
+    }
+
+    return .Valid(id, amount, vendor);
+}
+
+summarize :: (lines: []string) -> Report {
+    stats := Stats {
+        valid: 0,
+        incomplete: 0,
+        corrupt: 0,
+        total: 0.0,
+    };
+
+    accepted: []Row = fill_slice(MAX_ROWS, .Corrupt);
+
+    for line in lines {
+        row := parse_row(line);
+
+        match row {
+            .Valid(id, amount, vendor) => {
+                stats.valid += 1;
+                stats.total += amount;
+                if stats.valid <= MAX_ROWS {
+                    accepted[stats.valid - 1] = .Valid(id, amount, vendor);
+                }
+            },
+            .Incomplete(reason) => {
+                stats.incomplete += 1;
+            },
+            .Corrupt => {
+                stats.corrupt += 1;
+            },
+        }
+    }
+
+    kept := stats.valid;
+    if kept > MAX_ROWS {
+        kept = MAX_ROWS;
+    }
+
+    return Report {
+        stats: stats,
+        accepted: accepted[0..kept],
+    };
+}
+
+print_report :: (report: Report) -> void {
+    io.print_text("valid: ");
+    io.println_u64(report.stats.valid);
+    io.print_text("incomplete: ");
+    io.println_u64(report.stats.incomplete);
+    io.print_text("corrupt: ");
+    io.println_u64(report.stats.corrupt);
+    io.print_text("total: ");
+    io.println_f64(report.stats.total);
+}
+
+main :: (path: string) -> !u64 {
+    text := try read_text(path);
+    lines := strings.lines(text);
+    report := summarize(lines);
+    print_report(report);
+    return report.stats.valid * 1_000_000 + report.stats.incomplete * 1_000 + report.stats.corrupt;
+}
+
+test parses_and_normalizes_a_valid_row :: () -> bool {
+    row := parse_row("7,42.50,  Acme ");
+    ok := false;
+    match row {
+        .Valid(id, amount, vendor) => {
+            ok = id == 7 && amount == 42.5 && vendor.len == 4 && vendor[0] == 'a' && vendor[3] == 'e';
+        },
+        .Incomplete(reason) => {},
+        .Corrupt => {},
+    }
+    return ok;
+}
+
+test rejects_negative_amounts_and_reserved_vendors :: () -> bool {
+    negative := false;
+    match parse_row("3,-1.00,X") {
+        .Incomplete(reason) => { negative = true; },
+        .Valid(id, amount, vendor) => {},
+        .Corrupt => {},
+    }
+    reserved := false;
+    match parse_row("4,1.00,#secret") {
+        .Incomplete(reason) => { reserved = true; },
+        .Valid(id, amount, vendor) => {},
+        .Corrupt => {},
+    }
+    return negative && reserved;
+}
+
+test summarizes_counts_and_total :: () -> bool {
+    lines: []string = fill_slice(3, "");
+    lines[0] = "1,10.00,Alpha";
+    lines[1] = "bad-row";
+    lines[2] = "2,5.00,Beta";
+    report := summarize(lines);
+    return report.stats.valid == 2 && report.stats.corrupt == 1 &&
+        report.stats.incomplete == 0 && report.stats.total == 15.0 &&
+        report.accepted.len == 2;
+}

@@ -1,0 +1,12 @@
+import io;
+import data;
+
+main :: (path: string) -> !u64 {
+    text := try io.read_text(path);
+    rows := try data.read_rows(text);
+    total: u64 = 0;
+    for row in rows {
+        total += row;
+    }
+    return total;
+}

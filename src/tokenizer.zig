@@ -35,10 +35,7 @@ pub const Token = struct {
         invalid,
         eof,
 
-        /// Statement terminator.
-        ///
-        /// Both an explicit `;` and an eligible newline may
-        /// eventually produce this token.
+        /// Explicit statement terminator (`;`).
         term,
 
         // Names and literals
@@ -53,6 +50,7 @@ pub const Token = struct {
         bang, // !
         pipe, // |
         pipe_pipe, // ||
+        ampersand, // &
         ampersand_ampersand, // &&
 
         equal, // =
@@ -101,6 +99,7 @@ pub const Token = struct {
         equal_angle_bracket_right, // =>
     };
 
+    // The map groups spellings by length at comptime before checking exact matches.
     pub const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
         .{ "import", .keyword_import },
         .{ "struct", .keyword_struct },
@@ -121,8 +120,8 @@ pub const Token = struct {
         .{ "in", .keyword_in },
     });
 
-    pub fn getKeyword(bytes: []const u8) ?Token.Tag {
-        return keywords.get(bytes);
+    pub fn getKeyword(identifier: []const u8) ?Token.Tag {
+        return keywords.get(identifier);
     }
 
     pub fn getLexeme(self: Token, source: []const u8) []const u8 {
@@ -131,14 +130,15 @@ pub const Token = struct {
 };
 
 pub const Tokenizer = struct {
-    buffer: [:0]const u8,
-    index: u32,
+    source: [:0]const u8,
+    byte_offset: u32,
     previous_tag: ?Token.Tag,
 
-    pub fn init(buffer: [:0]const u8) Tokenizer {
+    pub fn init(source: [:0]const u8) Tokenizer {
         return .{
-            .buffer = buffer,
-            .index = if (std.mem.startsWith(u8, buffer, "\xEF\xBB\xBF")) 3 else 0,
+            .source = source,
+            // Skip a UTF-8 byte order mark at the beginning of the source.
+            .byte_offset = if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) 3 else 0,
             .previous_tag = null,
         };
     }
@@ -147,15 +147,15 @@ pub const Tokenizer = struct {
         start,
         invalid,
         identifier,
-        int,
-        int_exponent,
-        int_period,
+        integer,
+        integer_exponent,
+        integer_period,
         float,
         float_exponent,
         string_literal,
-        string_literal_backslash,
+        string_escape,
         char_literal,
-        char_literal_backslash,
+        char_escape,
         line_comment,
         block_comment,
         equal,
@@ -173,89 +173,90 @@ pub const Tokenizer = struct {
     };
 
     pub fn next(self: *Tokenizer) Token {
-        var result: Token = .{
-            .start = self.index,
+        var token: Token = .{
+            .start = self.byte_offset,
             .end = undefined,
             .tag = undefined,
         };
 
-        var comment_depth: usize = 0;
+        var block_comment_depth: usize = 0;
 
         state: switch (State.start) {
-            .start => switch (self.buffer[self.index]) {
+            .start => switch (self.source[self.byte_offset]) {
                 0 => {
-                    switch (self.index == self.buffer.len) {
-                        true => return .{ .tag = .eof, .start = self.index, .end = self.index },
+                    // A NUL inside the source is an invalid byte. The sentinel marks EOF.
+                    switch (self.byte_offset == self.source.len) {
+                        true => return .{ .tag = .eof, .start = self.byte_offset, .end = self.byte_offset },
                         false => continue :state .invalid,
                     }
                 },
                 ' ', '\t', '\r', '\n' => {
-                    self.index += 1;
-                    result.start = self.index;
+                    self.byte_offset += 1;
+                    token.start = self.byte_offset;
                     continue :state .start;
                 },
                 'a'...'z', 'A'...'Z', '_' => {
-                    result.tag = .identifier;
+                    token.tag = .identifier;
                     continue :state .identifier;
                 },
                 '0'...'9' => {
-                    result.tag = .number_literal;
-                    self.index += 1;
-                    continue :state .int;
+                    token.tag = .number_literal;
+                    self.byte_offset += 1;
+                    continue :state .integer;
                 },
                 '"' => {
-                    result.tag = .string_literal;
-                    self.index += 1;
+                    token.tag = .string_literal;
+                    self.byte_offset += 1;
                     continue :state .string_literal;
                 },
                 '\'' => {
-                    result.tag = .char_literal;
-                    self.index += 1;
+                    token.tag = .char_literal;
+                    self.byte_offset += 1;
                     continue :state .char_literal;
                 },
                 ';' => {
-                    result.tag = .term;
-                    self.index += 1;
+                    token.tag = .term;
+                    self.byte_offset += 1;
                 },
                 '%' => {
-                    result.tag = .percent;
-                    self.index += 1;
+                    token.tag = .percent;
+                    self.byte_offset += 1;
                 },
                 '(' => {
-                    result.tag = .l_paren;
-                    self.index += 1;
+                    token.tag = .l_paren;
+                    self.byte_offset += 1;
                 },
                 ')' => {
-                    result.tag = .r_paren;
-                    self.index += 1;
+                    token.tag = .r_paren;
+                    self.byte_offset += 1;
                 },
                 '{' => {
-                    result.tag = .l_brace;
-                    self.index += 1;
+                    token.tag = .l_brace;
+                    self.byte_offset += 1;
                 },
                 '}' => {
-                    result.tag = .r_brace;
-                    self.index += 1;
+                    token.tag = .r_brace;
+                    self.byte_offset += 1;
                 },
                 '[' => {
-                    result.tag = .l_bracket;
-                    self.index += 1;
+                    token.tag = .l_bracket;
+                    self.byte_offset += 1;
                 },
                 ']' => {
-                    result.tag = .r_bracket;
-                    self.index += 1;
+                    token.tag = .r_bracket;
+                    self.byte_offset += 1;
                 },
                 ',' => {
-                    result.tag = .comma;
-                    self.index += 1;
+                    token.tag = .comma;
+                    self.byte_offset += 1;
                 },
                 '#' => {
-                    result.tag = .pound;
-                    self.index += 1;
+                    token.tag = .pound;
+                    self.byte_offset += 1;
                 },
                 '?' => {
-                    result.tag = .question_mark;
-                    self.index += 1;
+                    token.tag = .question_mark;
+                    self.byte_offset += 1;
                 },
                 '=' => continue :state .equal,
                 '!' => continue :state .bang,
@@ -273,60 +274,60 @@ pub const Tokenizer = struct {
             },
 
             .invalid => {
-                result.tag = .invalid;
-                self.index += 1;
+                token.tag = .invalid;
+                self.byte_offset += 1;
             },
 
             .identifier => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     'a'...'z', 'A'...'Z', '_', '0'...'9' => continue :state .identifier,
                     else => {
-                        const identifier = self.buffer[result.start..self.index];
-                        switch (identifier.len == 1 and identifier[0] == '_') {
-                            true => result.tag = .underscore,
-                            false => result.tag = Token.getKeyword(identifier) orelse .identifier,
-                        }
+                        const identifier = self.source[token.start..self.byte_offset];
+                        token.tag = if (identifier.len == 1 and identifier[0] == '_')
+                            .underscore
+                        else
+                            Token.getKeyword(identifier) orelse .identifier;
                     },
                 }
             },
 
-            .int => switch (self.buffer[self.index]) {
-                '.' => continue :state .int_period,
+            .integer => switch (self.source[self.byte_offset]) {
+                '.' => continue :state .integer_period,
                 '_', 'a'...'d', 'f'...'z', 'A'...'D', 'F'...'Z', '0'...'9' => {
-                    self.index += 1;
-                    continue :state .int;
+                    self.byte_offset += 1;
+                    continue :state .integer;
                 },
-                'e', 'E' => continue :state .int_exponent,
+                'e', 'E' => continue :state .integer_exponent,
                 else => {},
             },
 
-            .int_exponent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+            .integer_exponent => {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '-', '+' => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .float;
                     },
-                    else => continue :state .int,
+                    else => continue :state .integer,
                 }
             },
 
-            .int_period => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+            .integer_period => {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '_', 'a'...'d', 'f'...'z', 'A'...'D', 'F'...'Z', '0'...'9' => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .float;
                     },
                     'e', 'E' => continue :state .float_exponent,
-                    else => self.index -= 1,
+                    else => self.byte_offset -= 1,
                 }
             },
 
-            .float => switch (self.buffer[self.index]) {
+            .float => switch (self.source[self.byte_offset]) {
                 '_', 'a'...'d', 'f'...'z', 'A'...'D', 'F'...'Z', '0'...'9' => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .float;
                 },
                 'e', 'E' => continue :state .float_exponent,
@@ -334,307 +335,307 @@ pub const Tokenizer = struct {
             },
 
             .float_exponent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '-', '+' => self.index += 1,
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
+                    '-', '+' => self.byte_offset += 1,
                     else => {},
                 }
                 continue :state .float;
             },
 
-            .string_literal => switch (self.buffer[self.index]) {
+            .string_literal => switch (self.source[self.byte_offset]) {
                 0 => {
-                    switch (self.index != self.buffer.len) {
-                        true => self.index += 1,
+                    switch (self.byte_offset != self.source.len) {
+                        true => self.byte_offset += 1,
                         false => {},
                     }
-                    result.tag = .invalid;
+                    token.tag = .invalid;
                 },
-                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => result.tag = .invalid,
+                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => token.tag = .invalid,
                 '\\' => {
-                    self.index += 1;
-                    continue :state .string_literal_backslash;
+                    self.byte_offset += 1;
+                    continue :state .string_escape;
                 },
-                '"' => self.index += 1,
+                '"' => self.byte_offset += 1,
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .string_literal;
                 },
             },
 
-            .string_literal_backslash => switch (self.buffer[self.index]) {
+            .string_escape => switch (self.source[self.byte_offset]) {
                 0 => {
-                    switch (self.index != self.buffer.len) {
-                        true => self.index += 1,
+                    switch (self.byte_offset != self.source.len) {
+                        true => self.byte_offset += 1,
                         false => {},
                     }
-                    result.tag = .invalid;
+                    token.tag = .invalid;
                 },
-                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => result.tag = .invalid,
+                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => token.tag = .invalid,
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .string_literal;
                 },
             },
 
-            .char_literal => switch (self.buffer[self.index]) {
+            .char_literal => switch (self.source[self.byte_offset]) {
                 0 => {
-                    switch (self.index != self.buffer.len) {
-                        true => self.index += 1,
+                    switch (self.byte_offset != self.source.len) {
+                        true => self.byte_offset += 1,
                         false => {},
                     }
-                    result.tag = .invalid;
+                    token.tag = .invalid;
                 },
-                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => result.tag = .invalid,
+                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => token.tag = .invalid,
                 '\\' => {
-                    self.index += 1;
-                    continue :state .char_literal_backslash;
+                    self.byte_offset += 1;
+                    continue :state .char_escape;
                 },
-                '\'' => self.index += 1,
+                '\'' => self.byte_offset += 1,
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .char_literal;
                 },
             },
 
-            .char_literal_backslash => switch (self.buffer[self.index]) {
+            .char_escape => switch (self.source[self.byte_offset]) {
                 0 => {
-                    switch (self.index != self.buffer.len) {
-                        true => self.index += 1,
+                    switch (self.byte_offset != self.source.len) {
+                        true => self.byte_offset += 1,
                         false => {},
                     }
-                    result.tag = .invalid;
+                    token.tag = .invalid;
                 },
-                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => result.tag = .invalid,
+                '\n', 0x01...0x09, 0x0b...0x1f, 0x7f => token.tag = .invalid,
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .char_literal;
                 },
             },
 
-            .line_comment => switch (self.buffer[self.index]) {
-                0 => switch (self.index == self.buffer.len) {
+            .line_comment => switch (self.source[self.byte_offset]) {
+                0 => switch (self.byte_offset == self.source.len) {
                     true => {
-                        result.start = self.index;
+                        token.start = self.byte_offset;
                         continue :state .start;
                     },
                     false => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .line_comment;
                     },
                 },
                 '\n' => {
-                    result.start = self.index;
+                    token.start = self.byte_offset;
                     continue :state .start;
                 },
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .line_comment;
                 },
             },
 
-            .block_comment => switch (self.buffer[self.index]) {
-                0 => switch (self.index == self.buffer.len) {
-                    true => result.tag = .invalid,
+            .block_comment => switch (self.source[self.byte_offset]) {
+                0 => switch (self.byte_offset == self.source.len) {
+                    true => token.tag = .invalid,
                     false => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .block_comment;
                     },
                 },
-                '/' => switch (self.buffer[self.index + 1]) {
+                '/' => switch (self.source[self.byte_offset + 1]) {
                     '*' => {
-                        comment_depth += 1;
-                        self.index += 2;
+                        block_comment_depth += 1;
+                        self.byte_offset += 2;
                         continue :state .block_comment;
                     },
                     else => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .block_comment;
                     },
                 },
-                '*' => switch (self.buffer[self.index + 1]) {
+                '*' => switch (self.source[self.byte_offset + 1]) {
                     '/' => {
-                        comment_depth -= 1;
-                        self.index += 2;
+                        block_comment_depth -= 1;
+                        self.byte_offset += 2;
 
-                        if (comment_depth == 0) {
-                            result.start = self.index;
+                        if (block_comment_depth == 0) {
+                            token.start = self.byte_offset;
                             continue :state .start;
                         }
 
                         continue :state .block_comment;
                     },
                     else => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .block_comment;
                     },
                 },
                 else => {
-                    self.index += 1;
+                    self.byte_offset += 1;
                     continue :state .block_comment;
                 },
             },
             .equal => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .equal_equal;
-                        self.index += 1;
+                        token.tag = .equal_equal;
+                        self.byte_offset += 1;
                     },
                     '>' => {
-                        result.tag = .equal_angle_bracket_right;
-                        self.index += 1;
+                        token.tag = .equal_angle_bracket_right;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .equal,
+                    else => token.tag = .equal,
                 }
             },
 
             .bang => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .bang_equal;
-                        self.index += 1;
+                        token.tag = .bang_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .bang,
+                    else => token.tag = .bang,
                 }
             },
 
             .ampersand => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '&' => {
-                        result.tag = .ampersand_ampersand;
-                        self.index += 1;
+                        token.tag = .ampersand_ampersand;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .invalid,
+                    else => token.tag = .ampersand,
                 }
             },
 
             .pipe => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '|' => {
-                        result.tag = .pipe_pipe;
-                        self.index += 1;
+                        token.tag = .pipe_pipe;
+                        self.byte_offset += 1;
                     },
                     '>' => {
-                        result.tag = .pipe_angle_bracket_right;
-                        self.index += 1;
+                        token.tag = .pipe_angle_bracket_right;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .pipe,
+                    else => token.tag = .pipe,
                 }
             },
 
             .minus => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .minus_equal;
-                        self.index += 1;
+                        token.tag = .minus_equal;
+                        self.byte_offset += 1;
                     },
                     '>' => {
-                        result.tag = .minus_angle_bracket_right;
-                        self.index += 1;
+                        token.tag = .minus_angle_bracket_right;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .minus,
+                    else => token.tag = .minus,
                 }
             },
 
             .plus => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .plus_equal;
-                        self.index += 1;
+                        token.tag = .plus_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .plus,
+                    else => token.tag = .plus,
                 }
             },
 
             .asterisk => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .asterisk_equal;
-                        self.index += 1;
+                        token.tag = .asterisk_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .asterisk,
+                    else => token.tag = .asterisk,
                 }
             },
 
             .slash => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '/' => {
-                        self.index += 1;
+                        self.byte_offset += 1;
                         continue :state .line_comment;
                     },
                     '*' => {
-                        comment_depth = 1;
-                        self.index += 1;
+                        block_comment_depth = 1;
+                        self.byte_offset += 1;
                         continue :state .block_comment;
                     },
                     '=' => {
-                        result.tag = .slash_equal;
-                        self.index += 1;
+                        token.tag = .slash_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .slash,
+                    else => token.tag = .slash,
                 }
             },
 
             .colon => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     ':' => {
-                        result.tag = .colon_colon;
-                        self.index += 1;
+                        token.tag = .colon_colon;
+                        self.byte_offset += 1;
                     },
                     '=' => {
-                        result.tag = .colon_equal;
-                        self.index += 1;
+                        token.tag = .colon_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .colon,
+                    else => token.tag = .colon,
                 }
             },
 
             .period => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '.' => {
-                        result.tag = .period_period;
-                        self.index += 1;
+                        token.tag = .period_period;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .period,
+                    else => token.tag = .period,
                 }
             },
 
             .angle_bracket_left => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .angle_bracket_left_equal;
-                        self.index += 1;
+                        token.tag = .angle_bracket_left_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .angle_bracket_left,
+                    else => token.tag = .angle_bracket_left,
                 }
             },
 
             .angle_bracket_right => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
                     '=' => {
-                        result.tag = .angle_bracket_right_equal;
-                        self.index += 1;
+                        token.tag = .angle_bracket_right_equal;
+                        self.byte_offset += 1;
                     },
-                    else => result.tag = .angle_bracket_right,
+                    else => token.tag = .angle_bracket_right,
                 }
             },
         }
 
-        result.end = self.index;
-        self.previous_tag = result.tag;
-        return result;
+        token.end = self.byte_offset;
+        self.previous_tag = token.tag;
+        return token;
     }
 };
 

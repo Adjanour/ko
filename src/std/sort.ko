@@ -1,0 +1,62 @@
+// std.sort — in-place ascending sort and binary search over []u64 views.
+// Slices are mutable views over caller-owned storage, so sort mutates the
+// caller's buffer. Search returns a 0-based index as ?u64 (none = absent).
+
+sort_u64 :: (values: []u64) -> void {
+    if values.len == 0 {
+        return;
+    }
+    for pass in 0..values.len {
+        for j in 0..values.len - 1 {
+            if values[j] > values[j + 1] {
+                tmp := values[j];
+                values[j] = values[j + 1];
+                values[j + 1] = tmp;
+            }
+        }
+    }
+}
+
+binary_search_u64 :: (values: []u64, target: u64) -> ?u64 {
+    lo: u64 = 0;
+    hi: u64 = values.len;
+    while lo < hi {
+        mid := lo + (hi - lo) / 2;
+        if values[mid] == target {
+            return mid;
+        } else if values[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return none;
+}
+
+test sort_orders_in_place :: () -> bool {
+    values: []u64 = fill_slice(4, 0);
+    values[0] = 9;
+    values[1] = 1;
+    values[2] = 4;
+    values[3] = 1;
+    sort_u64(values);
+    return values[0] == 1 && values[1] == 1 && values[2] == 4 && values[3] == 9;
+}
+
+test binary_search_finds_and_misses :: () -> bool {
+    values: []u64 = fill_slice(3, 0);
+    values[0] = 10;
+    values[1] = 20;
+    values[2] = 30;
+    if binary_search_u64(values, 30) |position| {
+        if position != 2 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if binary_search_u64(values, 99) |found| {
+        return false;
+    }
+    return true;
+}

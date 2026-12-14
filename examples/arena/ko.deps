@@ -1,0 +1,3 @@
+# Explicit std root override (the compiler also embeds stdlib sources, and
+# `import std.mem;` resolves without this binding; the binding wins).
+std = ../../src/std/mem.ko

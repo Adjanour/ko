@@ -1,0 +1,266 @@
+// std.strings — a mutable byte builder that freezes into an immutable
+// string value (see docs/LANGUAGE.md, "String type distinctions").
+//
+// The Builder owns a []u8 backing buffer (caller-controlled execution-arena
+// storage via fill_slice) and a length. Mutations append and double the
+// buffer when full. `to_string` freezes the used prefix as a string *view*
+// over the same storage: afterwards the builder must not be mutated or
+// grown, exactly like discarding a slice after freezing it. `slice` returns
+// the used prefix as a mutable view while building continues.
+//
+// Mutators take *Builder and use copy-out/write-back, as in std.mem.
+
+Builder :: struct {
+    buffer: []u8,
+    len: u64,
+}
+
+init :: () -> Builder {
+    return Builder { buffer: fill_slice(0, 0), len: 0 };
+}
+
+init_capacity :: (capacity: u64) -> Builder {
+    return Builder { buffer: fill_slice(capacity, 0), len: 0 };
+}
+
+len :: (builder: Builder) -> u64 {
+    return builder.len;
+}
+
+capacity :: (builder: Builder) -> u64 {
+    return builder.buffer.len;
+}
+
+reset :: (builder: *Builder) -> void {
+    b := builder.*;
+    b.len = 0;
+    builder.* = b;
+}
+
+// Ensure room for `extra` more bytes, doubling capacity (minimum 16).
+private grow :: (builder: *Builder, extra: u64) -> void {
+    b := builder.*;
+    needed := b.len + extra;
+    if needed <= b.buffer.len {
+        return;
+    }
+    new_capacity: u64 = 16;
+    if b.buffer.len > new_capacity {
+        new_capacity = b.buffer.len;
+    }
+    while new_capacity < needed {
+        new_capacity *= 2;
+    }
+    grown: []u8 = fill_slice(new_capacity, 0);
+    for index in 0..b.len {
+        grown[index] = b.buffer[index];
+    }
+    b.buffer = grown;
+    builder.* = b;
+}
+
+write_byte :: (builder: *Builder, byte: u8) -> void {
+    grow(builder, 1);
+    b := builder.*;
+    b.buffer[b.len] = byte;
+    b.len += 1;
+    builder.* = b;
+}
+
+write_bytes :: (builder: *Builder, bytes: []u8) -> void {
+    grow(builder, bytes.len);
+    b := builder.*;
+    for byte, index in bytes {
+        b.buffer[b.len + index] = byte;
+    }
+    b.len += bytes.len;
+    builder.* = b;
+}
+
+write_string :: (builder: *Builder, text: string) -> void {
+    grow(builder, text.len);
+    b := builder.*;
+    for index in 0..text.len {
+        b.buffer[b.len + index] = text[index];
+    }
+    b.len += text.len;
+    builder.* = b;
+}
+
+// The used prefix as a mutable byte view.
+slice :: (builder: Builder) -> []u8 {
+    return builder.buffer[0..builder.len];
+}
+
+// Freeze the used prefix as a string view. Do not mutate or grow the
+// builder afterwards — the string shares its storage.
+to_string :: (builder: Builder) -> string {
+    return bytes_to_string(builder.buffer[0..builder.len]);
+}
+
+// Split on a single-byte separator into subslice views of `text`
+// (storage for the part list is fresh fill_slice storage).
+split :: (text: string, separator: u8) -> []string {
+    count: u64 = 1;
+    for i in 0..text.len {
+        if text[i] == separator {
+            count += 1;
+        }
+    }
+    parts: []string = fill_slice(count, "");
+    start: u64 = 0;
+    slot: u64 = 0;
+    for i in 0..text.len {
+        if text[i] == separator {
+            parts[slot] = text[start..i];
+            slot += 1;
+            start = i + 1;
+        }
+    }
+    parts[slot] = text[start..text.len];
+    return parts;
+}
+
+// Split into lines on '\n'. A trailing newline does not produce a final
+// empty line; empty text yields no lines.
+lines :: (text: string) -> []string {
+    if text.len == 0 {
+        return fill_slice(0, "");
+    }
+    parts := split(text, '\n');
+    if text[text.len - 1] == '\n' {
+        return parts[0..parts.len - 1];
+    }
+    return parts;
+}
+
+index_of :: (text: string, needle: u8) -> ?u64 {
+    for i in 0..text.len {
+        if text[i] == needle {
+            return i;
+        }
+    }
+    return none;
+}
+
+contains :: (text: string, needle: u8) -> bool {
+    if index_of(text, needle) |position| {
+        return true;
+    }
+    return false;
+}
+
+parse_u64 :: (text: string) -> !u64 {
+    if text.len == 0 {
+        return fail("empty integer");
+    }
+    value: u64 = 0;
+    limit: u64 = 18446744073709551615;
+    for i in 0..text.len {
+        b := text[i];
+        if b < '0' || b > '9' {
+            return fail("invalid integer");
+        }
+        if value > limit / 10 {
+            return fail("integer overflow");
+        }
+        value = value * 10 + u64(b - '0');
+    }
+    return value;
+}
+
+// Unsigned decimal float: digits with at most one '.', no sign, no exponent.
+parse_f64 :: (text: string) -> !f64 {
+    value: f64 = 0.0;
+    scale: f64 = 1.0;
+    seen_digit := false;
+    seen_dot := false;
+    for i in 0..text.len {
+        b := text[i];
+        if b == '.' {
+            if seen_dot {
+                return fail("invalid float");
+            }
+            seen_dot = true;
+        } else if b >= '0' && b <= '9' {
+            seen_digit = true;
+            if seen_dot {
+                scale = scale * 10.0;
+                value = value + f64(b - '0') / scale;
+            } else {
+                value = value * 10.0 + f64(b - '0');
+            }
+        } else {
+            return fail("invalid float");
+        }
+    }
+    if !seen_digit {
+        return fail("empty float");
+    }
+    return value;
+}
+
+test split_lines_and_search :: () -> bool {
+    parts := split("a,b,,d", ',');
+    if parts.len != 4 || parts[0] != "a" || parts[2] != "" || parts[3] != "d" {
+        return false;
+    }
+    rows := lines("one\ntwo\n");
+    if rows.len != 2 || rows[1] != "two" {
+        return false;
+    }
+    if index_of("hello", 'l') |position| {
+        if position != 2 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return contains("hello", 'z') == false && contains("hello", 'h');
+}
+
+private parse_u64_fails :: (text: string) -> bool {
+    value := parse_u64(text) or return true;
+    return false;
+}
+
+private parse_f64_fails :: (text: string) -> bool {
+    value := parse_f64(text) or return true;
+    return false;
+}
+
+test parse_numbers :: () -> bool {
+    a := parse_u64("42007") or return false;
+    f := parse_f64("42.50") or return false;
+    return a == 42007 && f == 42.5 && parse_u64_fails("12x") && parse_f64_fails("-1.0");
+}
+
+test builder_appends_bytes_and_strings :: () -> bool {
+    b := init();
+    write_string(&b, "ko");
+    write_byte(&b, '!');
+    write_bytes(&b, fill_slice(0, 0));
+    return len(b) == 3 && to_string(b) == "ko!";
+}
+
+test builder_grows_beyond_initial_capacity :: () -> bool {
+    b := init_capacity(2);
+    for i in 0..100 {
+        write_byte(&b, u8(i % 26 + 'a'));
+    }
+    total: u64 = 0;
+    for byte in slice(b) {
+        total += u64(byte);
+    }
+    // Sum: 97*100 ('a' each) + sum(i % 26 for i in 0..100) = 9700 + 1206.
+    return len(b) == 100 && capacity(b) >= 100 && total == 10906;
+}
+
+test builder_reset_keeps_capacity :: () -> bool {
+    b := init_capacity(8);
+    write_string(&b, "hello");
+    cap := capacity(b);
+    reset(&b);
+    write_string(&b, "ko");
+    return len(b) == 2 && capacity(b) == cap && to_string(b) == "ko";
+}

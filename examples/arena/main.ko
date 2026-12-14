@@ -1,0 +1,70 @@
+// Byte-arena demo: build normalized vendor names inside a `std.mem` arena
+// and return a checksum of the arena's contents. Exercises grouped
+// allocation (one buffer, bump offsets), alignment, reset/reuse, and the
+// `?[]u8` exhaustion result. See docs/LANGUAGE.md §20 for the API contract.
+
+import std.mem;
+
+add_name :: (arena: *mem.Arena, text: string) -> bool {
+    normalized := text |> trim |> lowercase;
+    copy: []u8 = fill_slice(normalized.len, 0);
+    for index in 0..normalized.len {
+        copy[index] = normalized[index];
+    }
+    if mem.dup_bytes(arena, copy) |bytes| {
+        return bytes.len == normalized.len;
+    }
+    return false;
+}
+
+checksum :: (arena: mem.Arena, count: u64) -> u64 {
+    total: u64 = 0;
+    for byte in arena.buffer[0..mem.used(arena)] {
+        total += u64(byte);
+    }
+    return total * 1000 + count;
+}
+
+main :: () -> u64 {
+    arena := mem.init(64);
+    defer mem.free(&arena);
+    if !add_name(&arena, "  Acme ") {
+        return 0;
+    }
+    if !add_name(&arena, "GLOBEX") {
+        return 0;
+    }
+    // "acme" (97+99+109+101=406) + "globex" (103+108+111+98+101+120=641) = 1047
+    return checksum(arena, 2);
+}
+
+test arena_holds_both_names :: () -> bool {
+    arena := mem.init(64);
+    if !add_name(&arena, "  Acme ") {
+        return false;
+    }
+    if !add_name(&arena, "GLOBEX") {
+        return false;
+    }
+    return checksum(arena, 2) == 1047002 && mem.used(arena) == 10;
+}
+
+test reset_invalidates_and_reuses :: () -> bool {
+    arena := mem.init(16);
+    if mem.alloc_bytes(&arena, 4, 4) |bytes| {
+        bytes[0] = 65;
+        mem.reset(&arena);
+        if mem.alloc_bytes(&arena, 4, 4) |again| {
+            return again[0] == 65 && mem.peak_used(arena) == 4;
+        }
+    }
+    return false;
+}
+
+test exhaustion_is_none_not_a_trap :: () -> bool {
+    arena := mem.init(2);
+    if mem.alloc_bytes(&arena, 3, 1) |bytes| {
+        return false;
+    }
+    return true;
+}

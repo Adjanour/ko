@@ -1,0 +1,162 @@
+// std.mem — a byte arena over one grouped backing buffer.
+//
+// An Arena is a single `fill_slice` buffer plus a bump offset. Allocations
+// carve subviews out of the buffer; `reset` rewinds the offset (invalidating
+// every prior allocation, whose bytes later allocations reuse); `free`
+// empties the arena logically. The backing buffer itself belongs to the
+// caller-supplied execution arena, so nothing is returned to the OS here —
+// reclamation happens when that arena is reset (see docs/LANGUAGE.md §20).
+//
+// Procedures take `*Arena` and copy it out, mutate the copy, and write it
+// back through the pointer: field assignment through a dereferenced
+// parameter is not an assignment target in Kō, whole-record write-back is.
+
+Arena :: struct {
+    buffer: []u8,
+    offset: u64,
+    peak: u64,
+}
+
+init :: (capacity: u64) -> Arena {
+    return Arena {
+        buffer: fill_slice(capacity, 0),
+        offset: 0,
+        peak: 0,
+    };
+}
+
+used :: (arena: Arena) -> u64 {
+    return arena.offset;
+}
+
+capacity :: (arena: Arena) -> u64 {
+    return arena.buffer.len;
+}
+
+remaining :: (arena: Arena) -> u64 {
+    return arena.buffer.len - arena.offset;
+}
+
+peak_used :: (arena: Arena) -> u64 {
+    return arena.peak;
+}
+
+// Reserve `size` bytes aligned up to `align` (must be >= 1). Returns `none`
+// when the request does not fit in the remaining capacity.
+alloc_bytes :: (arena: *Arena, size: u64, align: u64) -> ?[]u8 {
+    a := arena.*;
+    if align == 0 {
+        return none;
+    }
+    if size > a.buffer.len {
+        return none;
+    }
+    padding := (align - a.offset % align) % align;
+    start := a.offset + padding;
+    end := start + size;
+    if end > a.buffer.len {
+        return none;
+    }
+    a.offset = end;
+    if end > a.peak {
+        a.peak = end;
+    }
+    arena.* = a;
+    return a.buffer[start..end];
+}
+
+// Copy `source` into arena storage; the copy shares no storage with the
+// source. Returns `none` when it does not fit.
+dup_bytes :: (arena: *Arena, source: []u8) -> ?[]u8 {
+    if alloc_bytes(arena, source.len, 1) |bytes| {
+        for byte, index in source {
+            bytes[index] = byte;
+        }
+        return bytes;
+    }
+    return none;
+}
+
+// Rewind to empty. Allocations made before the reset are invalidated: later
+// allocations reuse their bytes. The peak high-water mark is retained.
+reset :: (arena: *Arena) -> void {
+    a := arena.*;
+    a.offset = 0;
+    arena.* = a;
+}
+
+// Empty the arena (used and capacity become zero). In v0 this releases
+// nothing to the OS — the buffer dies with the caller's execution arena —
+// but after `free` every allocation attempt returns `none`.
+free :: (arena: *Arena) -> void {
+    a := arena.*;
+    a.offset = 0;
+    a.buffer = fill_slice(0, 0);
+    arena.* = a;
+}
+
+test alloc_aligns_and_bumps :: () -> bool {
+    arena := init(64);
+    if alloc_bytes(&arena, 3, 8) |first| {
+        if alloc_bytes(&arena, 2, 8) |second| {
+            // first at 0..3, second aligned up to 8..10
+            return first.len == 3 && second.len == 2 && used(arena) == 10 && peak_used(arena) == 10;
+        }
+    }
+    return false;
+}
+
+test alloc_returns_none_on_exhaustion_and_bad_align :: () -> bool {
+    arena := init(4);
+    if alloc_bytes(&arena, 5, 1) |bytes| {
+        return false;
+    }
+    if alloc_bytes(&arena, 1, 0) |bytes| {
+        return false;
+    }
+    if alloc_bytes(&arena, 4, 1) |bytes| {
+        if leftover_check(&arena) {
+            return bytes.len == 4;
+        }
+    }
+    return false;
+}
+
+private leftover_check :: (arena: *Arena) -> bool {
+    if alloc_bytes(arena, 1, 1) |bytes| {
+        return false;
+    }
+    return remaining(arena.*) == 0;
+}
+
+test reset_reuses_storage_and_free_releases_the_arena :: () -> bool {
+    arena := init(8);
+    if alloc_bytes(&arena, 8, 1) |bytes| {
+        bytes[0] = 65;
+        reset(&arena);
+        if alloc_bytes(&arena, 8, 1) |again| {
+            if again[0] != 65 {
+                return false;
+            }
+            free(&arena);
+            if alloc_bytes(&arena, 1, 1) |bytes| {
+                return false;
+            }
+            return capacity(arena) == 0 && peak_used(arena) == 8;
+        }
+    }
+    return false;
+}
+
+test dup_bytes_copies_without_aliasing :: () -> bool {
+    arena := init(16);
+    source: []u8 = fill_slice(3, 0);
+    source[0] = 1;
+    source[1] = 2;
+    source[2] = 3;
+    if dup_bytes(&arena, source) |copied| {
+        copied[0] = 99;
+        return source[0] == 1 && copied[0] == 99 && copied[2] == 3;
+    }
+    return false;
+}

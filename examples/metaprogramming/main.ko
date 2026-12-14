@@ -1,0 +1,6 @@
+Endpoints :: PairOf(u64);
+
+main :: () -> u64 {
+    endpoints := Endpoints { first: base, second: 22 };
+    return sum_bounds(Bounds { endpoints: endpoints });
+}

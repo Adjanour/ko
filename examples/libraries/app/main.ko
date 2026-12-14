@@ -1,0 +1,9 @@
+import numbers;
+
+main :: () -> u64 {
+    return numbers.answer();
+}
+
+test entry :: () -> bool {
+    return main() == 42;
+}

@@ -1,0 +1,50 @@
+// Sort a slice in place and binary-search it, via std.sort.
+//
+// Idioms on display: slices are mutable views over caller-owned storage
+// (`fill_slice` allocates the backing buffer from the caller's arena),
+// procedures borrow slices by value and mutate through them, and absence
+// is an optional (`?u64`) unwrapped with a capture instead of a sentinel.
+
+import std.sort;
+
+main :: () -> u64 {
+    values: []u64 = fill_slice(6, 0);
+    values[0] = 42;
+    values[1] = 7;
+    values[2] = 13;
+    values[3] = 99;
+    values[4] = 3;
+    values[5] = 56;
+    sort.sort_u64(values);
+    // Sorted: [3, 7, 13, 42, 56, 99]; 42 is at index 3, reported 1-based (4).
+    if sort.binary_search_u64(values, 42) |position| {
+        return (position + 1) * 100 + values.len;
+    }
+    return values[0];
+}
+
+test sorts_into_order :: () -> bool {
+    values: []u64 = fill_slice(4, 0);
+    values[0] = 9;
+    values[1] = 1;
+    values[2] = 4;
+    values[3] = 1;
+    sort.sort_u64(values);
+    return values[0] == 1 && values[1] == 1 && values[2] == 4 && values[3] == 9;
+}
+
+test finds_present_and_absent_values :: () -> bool {
+    values: []u64 = fill_slice(3, 0);
+    values[0] = 10;
+    values[1] = 20;
+    values[2] = 30;
+    if sort.binary_search_u64(values, 30) |position| {
+        if position != 2 { return false; }
+    } else {
+        return false;
+    }
+    if sort.binary_search_u64(values, 99) |found| {
+        return false;
+    }
+    return true;
+}

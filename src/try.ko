@@ -1,0 +1,42 @@
+Item :: struct {
+    value: u64,
+    weight: u64,
+}
+
+Score :: enum {
+    skipped,
+    silver(points: u64),
+    gold(points: u64),
+}
+
+score :: (item: Item) -> Score {
+    if item.weight == 0 {
+        return .skipped;
+    }
+
+    points := item.value * item.weight;
+    if points >= 100 {
+        return .gold(points);
+    }
+    return .silver(points);
+}
+
+contribution :: (result: Score) -> u64 {
+    return match result {
+        .skipped => 3,
+        .silver(points) => points / 2,
+        .gold(points) => points,
+    };
+}
+
+main :: () -> u64 {
+    total: u64 = 0;
+    for index in 0..5 {
+        item := Item {
+            value: u64(index + 1) * 10,
+            weight: u64(index),
+        };
+        total += contribution(score(item));
+    }
+    return total;
+}

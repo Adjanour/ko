@@ -1,0 +1,14 @@
+PairOf :: (T: type) -> type {
+    return record_type_of("first", T, "second", T);
+}
+
+PairU64 :: PairOf(u64);
+
+sum :: (pair: PairOf(u64)) -> u64 {
+    return pair.first + pair.second;
+}
+
+main :: () -> u64 {
+    pair := PairU64 { first: 20, second: 22 };
+    return sum(pair);
+}

@@ -1,0 +1,12 @@
+build :: () {
+    emit_source("base :: 20;");
+}
+
+type_decl_checked :: (id: u64, count: u64) {
+    if type_name(id) == "Bounds" && count == 1 {
+        endpoints := field_type(id, 0);
+        if field_count(endpoints) == 2 && field_name(endpoints, 1) == "second" {
+            emit_source("sum_bounds :: (bounds: Bounds) -> u64 { return bounds.endpoints.first + bounds.endpoints.second; }");
+        }
+    }
+}

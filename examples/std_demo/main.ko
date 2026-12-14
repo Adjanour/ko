@@ -1,0 +1,17 @@
+// Standard library tour: std.strings builds text, std.io prints it.
+// `import std.*` resolves to the compiler's embedded standard library —
+// no ko.deps binding needed (an explicit `std` binding still overrides).
+// Run interpreted:  ko examples/std_demo/main.ko
+// Run natively:     ko build --native=std_demo examples/std_demo/main.ko examples/std_demo/build.ko
+
+import std.io;
+import std.strings;
+
+main :: () -> void {
+    b := strings.init();
+    strings.write_string(&b, "answer=");
+    strings.write_byte(&b, '4');
+    strings.write_byte(&b, '2');
+    io.print_line(strings.to_string(b));
+    io.println_u64(1007);
+}

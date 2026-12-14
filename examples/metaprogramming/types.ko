@@ -1,0 +1,5 @@
+Bounds :: struct { endpoints: PairOf(u64) }
+
+PairOf :: (T: type) -> type {
+    return record_type_of("first", T, "second", T);
+}

@@ -1,6 +1,6 @@
 # Kō Learning and Build Plan
 
-**Status:** Tokenizer milestone complete; comprehension review remains
+**Status:** The frontend supports file imports, semantic checking, interpretation, reflection, and compile-time generation. Typed IR is in progress and the native backend is pending.
 **Owner:** Bernard
 **Toolchain:** Zig 0.17.0, pinned in `mise.toml`
 
@@ -8,40 +8,28 @@
 
 - [x] Build and test foundation
 - [x] Reliable tokenizer boundary
-- [ ] Parser
-- [ ] AST and diagnostics
-- [ ] Names and types
-- [ ] Intermediate representation
-- [ ] Execution or native code
+- [x] Parser
+- [x] AST and diagnostics
+- [x] Names and types
+- [x] Intermediate representation (verified, executable IR)
+- [x] Execution through the interpreter
+- [ ] Native code generation (design in `BACKEND_DESIGN.md`; LLVM IR text scaffold via `zig cc` first, then a direct x86-64 backend)
 
 ## Current state — read this first
 
-The tokenizer is the current implementation boundary. There is no parser yet.
+The compiler currently has a working vertical path from Kō source through parsing, semantic checks, interpreter execution, and generated reflection metadata. Compile-time Kō procedures receive checked type events, query target layouts, and submit source that re-enters checking in later compiler waves. Runtime Kō code can query the emitted descriptor tables.
 
-Completed:
+The checker covers scoped names, procedure signatures, scalar and numeric types, records, enums and exhaustiveness, optionals, fallible values, control flow, slices, and target-specific layouts. The interpreter executes checked programs and also serves as the compile-time evaluator. Reflection descriptors use flat indexed tables suitable for generated target data.
 
-- The normal `zig build test` command runs tokenizer tests through `src/main.zig`.
-- Invalid bytes consume one byte and preserve the next token.
-- Keywords, identifiers, operators, punctuation, Kō declaration tokens,
-  invalid input, and progress are tested with exact spans where appropriate.
-- `::`, `:=`, `..`, and `->` are recognized by the tokenizer.
+File-based execution, checking, testing, IR, and graph builds load a canonical import graph. Named dependency roots can point to entry files outside the application's directory. The checker resolves qualified procedures, constants, and types in their own modules. Graph builds place generated files in their destination modules and retain their emission sites. The older three-input build form still uses one runtime compilation unit.
 
-Verified commands:
+The native backend is designed but not yet implemented (`docs/BACKEND_DESIGN.md`): an LLVM IR text scaffold (compiled via the pinned `zig cc`, the same target Odin and Zig feed internally) proves the ABI and memory model against the executable IR, then a direct x86-64 backend replaces it. Compile-time evaluation and metaprogram dispatch already run on the IR interpreter end to end (Jai-style), and checked storage and traversal are per-file. The typed IR currently lowers scalar operations, numeric conversions, calls, mutable locals, records and nested field writes, enum construction, nested enum matches with literals and guards, optional and fallible construction, recovery, branches, loops, array and slice storage and access, pointers backed by interpreter storage, record field addresses, void calls, short-circuit expressions, optional captures, and deferred expressions on block fallthrough, return, break, and continue exits. IR procedure, local, parameter, and call identities are file-local `NodeId`s. The multifile file-reader example lowers from `main` through its library calls to an external declaration for file I/O, and declares its dependency root in `app/ko.deps`. Keep the interpreter as an executable reference while the backend-facing representation grows.
 
-```text
-zig build
-zig build run
-zig test src/tokenizer.zig       # 18 tests pass
-zig build test --summary all     # 19 tests pass
-```
+Build with `zig build`. Run `zig-out/bin/ko src/try.ko`, which prints `363`. Inspect syntax with `zig-out/bin/ko ast src/try.ko`; this parses without type checking. Inspect a checked procedure with `zig-out/bin/ko ir path/to/file.ko procedure_name`, or omit the name to see the lowering status of every procedure. Run the project suite with `zig build test`.
 
-One remaining action:
+The checker resolves single and many-item pointer types and checks supported pointer access, including `&local.field` chains. References into local (activation) storage may be borrowed as call arguments but cannot be returned or stored into aggregates or containers; `fill_slice` storage is caller-controlled allocation in the run's arena. Checker, interpreter, and IR traversal all work over per-file trees keyed by file-local `NodeId` via `Ast.Forest`; the assembled mega-tree is gone. The interpreter reads and writes pointers backed by its execution arena. Foreign raw addresses still need a memory-aware host or native backend.
 
-> Explain the cursor and half-open span rules in your own words, then review
-> the diff. Do not start the parser until that review is complete.
-
-The detailed checklist and historical session plan below are supporting notes,
-not additional work hidden from the summary above.
+The detailed checklist and historical session plan below record earlier decisions; update them as the backend boundary becomes concrete.
 
 ## 1. The point of this project
 
@@ -461,17 +449,17 @@ Later milestones are directional until the current milestone closes.
 The tokenizer now covers unified number literals, strings, characters, escapes,
 nested comments, semicolons and deterministic newline-to-`TERM` insertion.
 
-### M3 — Build an inspectable AST
+### M3 — Build an inspectable AST — implemented on `parser/full-implementation`
 
-Derive node vocabulary from the grammar, choose an arena representation, keep spans inspectable, and construct nodes manually in tests before writing the parser.
+The AST uses flat node storage, integer child indices, parallel source spans, and `extra_data` ranges for variable-length children. The parser tests inspect node tags, child relationships, and spans.
 
-### M4 — Parse expressions and declarations
+### M4 — Parse expressions and declarations — implemented on `parser/full-implementation`
 
-Build a small Pratt parser and recursive-descent statement/declaration parser. Start from adversarial inputs and explicit diagnostics rather than only valid examples.
+The parser uses recursive descent for declarations, statements, blocks, types, and control flow, with Pratt parsing for expressions. Tests include the repository example, precedence, contextual syntax, and malformed input with diagnostics.
 
 ### M5 — Resolve names and check simple types
 
-Introduce scopes, symbols and a deliberately small type-checking boundary. Prefer explainable errors over language breadth.
+Introduce scopes, symbols and a deliberately small type-checking boundary. Prefer explainable errors over language breadth. Review the [type-system design note](TYPE_SYSTEM_DESIGN.md) for the Jai and Zig comparisons, proposed rules, and first acceptance tests.
 
 ### M6 — Execute one vertical slice
 

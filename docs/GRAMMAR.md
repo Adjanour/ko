@@ -20,9 +20,11 @@ are literal tokens.
 
 (* TOP LEVEL *)
 
-program = { declaration }, EOF ;
+program = { declaration | TERM }, EOF ;
 
 declaration = import_decl | named_decl ;
+
+(* Standalone `TERM` tokens between top-level declarations are ignored. *)
 
 import_decl = "import", path, TERM ;
 
@@ -55,6 +57,7 @@ type =
       "!", type
     | "?", type
     | "[", "]", type
+    | "[", expression, "]", type
     | "*", type
     | "[", "*", "many", "]", type
     | path ;
@@ -68,8 +71,18 @@ type =
 procedure = "(", [ param_list ], ")", [ "->", type ], block ;
 
 named_decl =
-    IDENTIFIER, "::",
+    [ "private" | "test" ], IDENTIFIER, "::",
     ( struct_expr | enum_expr | procedure | expression, TERM ) ;
+
+extern_decl =
+    "extern", IDENTIFIER, "::", signature, TERM ;
+
+signature = "(", [ param_list ], ")", [ "->", type ] ;
+
+(* `private` and `test` are contextual identifiers recognized only in this
+   position; `test` declarations must be zero-argument procedures (checked
+   semantically). An `extern` declaration has an empty body by definition and
+   is implemented by the host under the declared name. *)
 
 param_list = param, { ",", param }, [ "," ] ;
 
@@ -184,12 +197,13 @@ binary_op =
 
 unary_expr = { unary_op }, postfix_expr ;
 
-unary_op = "!" | "-" | "try" ;
+unary_op = "!" | "-" | "&" | "try" ;
 
 postfix_expr = primary_expr, { postfix_part } ;
 
 postfix_part =
       ".", IDENTIFIER
+    | ".", "*"
     | "(", [ args ], ")"
     | "[", expression, "]" ;
 
@@ -199,6 +213,7 @@ primary_expr =
     | "(", expression, ")"
     | enum_literal
     | struct_literal
+    | array_literal
     | if_expr
     | match_expr ;
 
@@ -206,6 +221,8 @@ primary_expr =
 (* LITERALS AND CONSTRUCTION *)
 
 enum_literal = ".", IDENTIFIER ;
+
+array_literal = "[", [ args ], "]" ;
 
 struct_literal = path, "{", [ struct_initializer_list ], "}" ;
 
@@ -233,8 +250,8 @@ left-associative. There are currently no right-associative binary operators.
 | 40 | `<`, `>`, `<=`, `>=` | infix | left |
 | 50 | `+`, `-` | infix | left |
 | 60 | `*`, `/`, `%` | infix | left |
-| 70 | `!`, `-`, `try` | prefix | right-to-left nesting |
-| 80 | `.`, `(...)`, `[...]` | postfix | left-to-right chaining |
+| 70 | `!`, `-`, `&`, `try` | prefix | right-to-left nesting |
+| 80 | `.`, `.*`, `(...)`, `[...]` | postfix | left-to-right chaining |
 
 For a Pratt implementation using separate left and right binding powers, a
 left-associative infix operator at precedence `p` uses `(left = p, right =
@@ -257,8 +274,10 @@ Consequently, `a + b |> f or return fallback` groups as:
 
 ## Normative parser and tokenizer contract
 
-The EBNF and the following contextual rules jointly define the planned syntax.
-They are requirements for the tokenizer/parser, not claims about the current implementation.
+The EBNF and the following contextual rules jointly define the syntax. The
+tokenizer and parser implement them; where a form is parsed but restricted
+semantically (assignment targets, pointer places, lifetimes), the checker
+enforces the restriction and `LANGUAGE.md` states the rule.
 
 ### Statement boundaries and newlines
 
@@ -285,7 +304,11 @@ An unterminated final expression in a value-capable block supplies its value. A 
 
 `::` is top-level only; local initialized bindings use `:=` or `: T =`.
 Directives are supported only after `struct`/`enum` and before fields.
-Pointer operation syntax is deferred. Ordinary `a or b or c` and `a..b..c`
+Pointer operations are the prefix `&place` (address-of) and the postfix `p.*`
+(dereference); there is no prefix `*` dereference and no pointer arithmetic.
+Which places may be addressed (`&local`, `&local.field`, `&items[i]`) and the
+lifetime/escape rule for activation references are semantic checks, defined in
+`LANGUAGE.md` §19. Ordinary `a or b or c` and `a..b..c`
 are rejected; explicit grouping is permitted syntactically. Comparisons use
 left associativity; operand compatibility is checked semantically (there is
 no special chained-comparison meaning). Pipeline targets are postfix
@@ -324,3 +347,10 @@ strongly than pipeline.
 | `x := read()\n or return .Failed;` | One statement; newline is whitespace |
 | `x := data\n |> parse;` | One pipeline statement |
 | `return\n value;` | Return with operand |
+| `amount: *u64 = &outer.inner.amount;` | Address of a nested record field |
+| `amount.* += 21;` | Dereference assignment through `.*` |
+| `values: [2]u64 = [10, 20];` | Fixed array type and array literal |
+| `; x := 1;` | Top-level standalone terminator is ignored |
+| `defer if ready { cleanup(); };` | Deferred if statement; the `defer` terminator is required |
+| `extern read_text :: (path: string) -> !string;` | Extern declaration |
+| `private helper :: () -> u64 { return 1; }` | Module-private procedure |

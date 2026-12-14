@@ -1,0 +1,46 @@
+import decimal;
+
+read_rows :: (text: string) -> ![]u64 {
+    count := row_count(text);
+    rows: []u64 = fill_slice(count, 0);
+    row: u64 = 0;
+    start: u64 = 0;
+    for end in 0..text.len {
+        if text[end] == '\n' {
+            rows[row] = try decimal.parse(text[start..end]);
+            row += 1;
+            start = end + 1;
+        }
+    }
+    if start < text.len {
+        rows[row] = try decimal.parse(text[start..text.len]);
+    }
+    return rows;
+}
+
+private row_count :: (text: string) -> u64 {
+    if text.len == 0 { return 0; }
+    count: u64 = 0;
+    for index in 0..text.len {
+        if text[index] == '\n' { count += 1; }
+    }
+    if text[text.len - 1] != '\n' { count += 1; }
+    return count;
+}
+
+test stores_each_row :: () -> !bool {
+    rows := try read_rows("20\n22");
+    if rows.len != 2 { return false; }
+    if rows[0] != 20 { return false; }
+    return rows[1] == 22;
+}
+
+test accepts_empty_input :: () -> !bool {
+    rows := try read_rows("");
+    return rows.len == 0;
+}
+
+test rejects_an_invalid_row :: () -> bool {
+    rows := read_rows("20\nx\n") or return true;
+    return false;
+}
