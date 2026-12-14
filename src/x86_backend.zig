@@ -17,6 +17,8 @@ const Ast = @import("Ast.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
 const sema = @import("sema.zig");
+const metadata = @import("metadata.zig");
+const records = @import("records.zig");
 
 pub const EmitError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     UnsupportedIrOperation,
@@ -36,6 +38,10 @@ const Reg = enum(u4) {
     r9 = 9,
     r10 = 10,
     r11 = 11,
+    r12 = 12,
+    r13 = 13,
+    r14 = 14,
+    r15 = 15,
 
     fn code(self: Reg) u4 {
         return @fromBackingInt(@intCast(@backingInt(self)));
@@ -52,7 +58,27 @@ const arg_regs = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
 
 const TrapKind = enum { overflow, div_zero, bounds, invalid_path };
 
-const PatchKind = enum { block, trap_stub, func_call, trap_call, print_signed_call, print_unsigned_call, write_stdout_call, rodata_lea, label };
+const PatchKind = enum {
+    block,
+    trap_stub,
+    func_call,
+    trap_call,
+    print_signed_call,
+    print_unsigned_call,
+    write_stdout_call,
+    rodata_lea,
+    label,
+    memcpy_call,
+    memset_call,
+    arena_alloc_call,
+    arena_init_call,
+    ext_call,
+    bss_lea,
+    fill_call,
+    memcmp_call,
+    trim_call,
+    lowercase_call,
+};
 
 const Patch = struct {
     pos: u32, // offset of the rel32 field within this function's bytes
@@ -106,20 +132,129 @@ fn isScalarSubset(ty: sema.ScalarType) bool {
     return ty == .unit or ty == .boolean or integerInfo(ty) != null;
 }
 
+/// Phase-4 supported types: everything except floats and meta types.
+fn isSupportedType(ty: sema.ScalarType) bool {
+    return switch (ty) {
+        .float, .meta_type => false,
+        else => true,
+    };
+}
+
+/// ABI phase 1: scalars (bool/int/pointer/unit) by value in registers;
+/// everything else by pointer to a caller-owned copy, result via sret.
+fn isByPointer(ty: sema.ScalarType) bool {
+    return switch (ty) {
+        .unit, .boolean, .integer, .pointer, .many_pointer => false,
+        else => true,
+    };
+}
+
+fn successPayloadType(ty: sema.ScalarType) ?sema.ScalarType {
+    return switch (ty) {
+        .fallible => |payload| payload.scalar(),
+        .fallible_optional => |payload| .{ .optional = payload },
+        else => null,
+    };
+}
+
+fn wrapperPayloadType(ty: sema.ScalarType) ?sema.ScalarType {
+    return switch (ty) {
+        .optional => |payload| payload.scalar(),
+        else => successPayloadType(ty),
+    };
+}
+
 const Emitter = struct {
     allocator: std.mem.Allocator,
     module: *const ir.Module,
+    types: @import("records.zig").TypeTable,
     /// Trap/helper function slots appended after the user procedures.
     trap_index: usize,
     print_signed_index: usize,
     print_unsigned_index: usize,
     write_stdout_index: usize,
+    memcpy_index: usize,
+    memset_index: usize,
+    arena_init_index: usize,
+    arena_alloc_index: usize,
+    fill_index: usize,
+    memcmp_index: usize,
+    trim_index: usize,
+    lowercase_index: usize,
+    libc_base: u32 = 0,
+    rodata: std.ArrayList(u8) = .empty,
+    read_text_index: ?usize = null,
+    write_text_index: ?usize = null,
+    print_text_index: ?usize = null,
+    print_bytes_index: ?usize = null,
+    eprint_text_index: ?usize = null,
+    eprint_bytes_index: ?usize = null,
+    refl_find_type_index: ?usize = null,
+    refl_type_name_index: ?usize = null,
+    refl_type_size_index: ?usize = null,
+    refl_field_count_index: ?usize = null,
+    refl_field_offset_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
     body_ordinals: []const ?usize,
 
     const rodata_msgs = [_][]const u8{ "overflow", "division by zero", "bounds", "invalid path" };
+
+    const Sig = struct {
+        result: ?sema.ScalarType,
+        params: [6]sema.ScalarType = @splat(.unit),
+        count: usize = 0,
+    };
+
+    fn signatureFor(self: *const Emitter, entry: ir.Module.Entry) EmitError!Sig {
+        var sig: Sig = .{ .result = null };
+        if (entry.body) |body| {
+            sig.result = body.result_type;
+            for (body.instructions) |instruction| {
+                if (instruction.operation != .parameter) continue;
+                if (sig.count >= 6) return error.UnsupportedIrOperation;
+                sig.params[sig.count] = instruction.ty;
+                sig.count += 1;
+            }
+            return sig;
+        }
+        const program = self.module.program;
+        const node = program.forest.child(entry.declaration);
+        const parts = program.forest.children(node);
+        for (program.forest.children(parts[0])) |parameter| {
+            if (sig.count >= 6) return error.UnsupportedIrOperation;
+            sig.params[sig.count] = program.checked.typeOf(parameter) orelse return error.InvalidIr;
+            sig.count += 1;
+        }
+        if (parts.len == 3) sig.result = program.checked.typeOf(parts[1]);
+        return sig;
+    }
+
+    fn nativeExtIndex(self: *const Emitter, name: []const u8) ?usize {
+        if (std.mem.eql(u8, name, "read_text")) return self.read_text_index;
+        if (std.mem.eql(u8, name, "write_text")) return self.write_text_index;
+        if (std.mem.eql(u8, name, "print_text")) return self.print_text_index;
+        if (std.mem.eql(u8, name, "print_bytes")) return self.print_bytes_index;
+        if (std.mem.eql(u8, name, "eprint_text")) return self.eprint_text_index;
+        if (std.mem.eql(u8, name, "eprint_bytes")) return self.eprint_bytes_index;
+        if (std.mem.eql(u8, name, "find_type")) return self.refl_find_type_index;
+        if (std.mem.eql(u8, name, "type_name")) return self.refl_type_name_index;
+        if (std.mem.eql(u8, name, "type_size")) return self.refl_type_size_index;
+        if (std.mem.eql(u8, name, "field_count")) return self.refl_field_count_index;
+        if (std.mem.eql(u8, name, "field_offset")) return self.refl_field_offset_index;
+        return null;
+    }
+
+    fn isDefinedExtern(self: *const Emitter, name: []const u8) bool {
+        return self.nativeExtIndex(name) != null;
+    }
+
+    fn appendRodata(self: *Emitter, bytes: []const u8) EmitError!u32 {
+        const offset: u32 = @intCast(self.rodata.items.len);
+        try self.rodata.appendSlice(self.allocator, bytes);
+        return offset;
+    }
 
     fn entryIndex(self: *const Emitter, declaration: Ast.NodeId) ?usize {
         for (self.module.procedures, 0..) |entry, i| {
@@ -131,11 +266,153 @@ const Emitter = struct {
     fn functionName(_: *const Emitter, declaration: Ast.NodeId, allocator: std.mem.Allocator) EmitError![]const u8 {
         return try std.fmt.allocPrint(allocator, "ko_fn_{d}_{d}", .{ declaration.file, declaration.index });
     }
+
+    fn primitiveTypeId(_: *const Emitter, primitive: sema.ScalarType.Primitive) EmitError!@import("records.zig").TypeId {
+        return switch (primitive) {
+            .unit => .unit,
+            .boolean => .boolean,
+            .string => .string,
+            .integer => |kind| std.meta.stringToEnum(@import("records.zig").TypeId, @tagName(kind)) orelse return error.UnsupportedIrOperation,
+            .float => |kind| std.meta.stringToEnum(@import("records.zig").TypeId, @tagName(kind)) orelse return error.UnsupportedIrOperation,
+            .slice, .array, .pointer, .many_pointer, .record, .enumeration => |id| id,
+        };
+    }
+
+    fn findWrapper(self: *const Emitter, kind: @FieldType(@import("records.zig").WrappedType, "kind"), payload: @import("records.zig").TypeId) ?@import("records.zig").TypeId {
+        for (self.types.wrappers, 0..) |wrapper, index| {
+            if (wrapper.ty.kind == kind and wrapper.ty.payload == payload)
+                return @fromBackingInt(@import("records.zig").wrapper_base + @as(u32, @intCast(index)));
+        }
+        return null;
+    }
+
+    const WrapperLayout = struct { size: usize, payload_offset: usize };
+
+    fn wrapperLayout(self: *const Emitter, ty: sema.ScalarType) EmitError!WrapperLayout {
+        const id: records.TypeId = switch (ty) {
+            .optional => |payload| self.findWrapper(.optional, try self.primitiveTypeId(payload)) orelse return error.UnsupportedIrOperation,
+            .fallible => |payload| self.findWrapper(.fallible, try self.primitiveTypeId(payload)) orelse return error.UnsupportedIrOperation,
+            .fallible_optional => |payload| blk: {
+                const inner = self.findWrapper(.optional, try self.primitiveTypeId(payload)) orelse return error.UnsupportedIrOperation;
+                break :blk self.findWrapper(.fallible, inner) orelse return error.UnsupportedIrOperation;
+            },
+            else => return error.UnsupportedIrOperation,
+        };
+        const layout = self.types.wrapped(id) orelse return error.UnsupportedIrOperation;
+        if (layout.size == 0) return error.UnsupportedIrOperation;
+        return .{ .size = layout.size, .payload_offset = layout.payload_offset };
+    }
+
+    fn sizeOf(self: *const Emitter, ty: sema.ScalarType) EmitError!usize {
+        return switch (ty) {
+            .unit => 1,
+            .meta_type => return error.UnsupportedIrOperation,
+            .boolean => 1,
+            .integer => |kind| @as(usize, switch (kind) {
+                .i8, .u8 => 1,
+                .i16, .u16 => 2,
+                .i32, .u32 => 4,
+                else => 8,
+            }),
+            .float => 8,
+            .string, .slice => 16,
+            .array => |id| blk: {
+                const layout = self.types.array(id) orelse return error.UnsupportedIrOperation;
+                if (layout.layout.size != 0) break :blk layout.layout.size;
+                const elem_ty = sema.fieldType(self.types, layout.ty.element) orelse return error.UnsupportedIrOperation;
+                break :blk (try self.sizeOf(elem_ty)) * layout.ty.len;
+            },
+            .record => |id| (self.types.record(id) orelse return error.UnsupportedIrOperation).size,
+            .enumeration => |id| (self.types.enumeration(id) orelse return error.UnsupportedIrOperation).size,
+            .pointer, .many_pointer => 8,
+            .optional, .fallible, .fallible_optional => (try self.wrapperLayout(ty)).size,
+        };
+    }
+
+    fn alignOf(self: *const Emitter, ty: sema.ScalarType) EmitError!usize {
+        return switch (ty) {
+            .unit => 1,
+            .meta_type => return error.UnsupportedIrOperation,
+            .boolean => 1,
+            .integer => |kind| @as(usize, switch (kind) {
+                .i8, .u8 => 1,
+                .i16, .u16 => 2,
+                .i32, .u32 => 4,
+                else => 8,
+            }),
+            .float => 8,
+            .string, .slice => 8,
+            .array => |id| blk: {
+                const layout = self.types.array(id) orelse return error.UnsupportedIrOperation;
+                if (layout.layout.alignment != 0) break :blk layout.layout.alignment;
+                const elem_ty = sema.fieldType(self.types, layout.ty.element) orelse return error.UnsupportedIrOperation;
+                break :blk try self.alignOf(elem_ty);
+            },
+            .record => |id| (self.types.record(id) orelse return error.UnsupportedIrOperation).alignment,
+            .enumeration => |id| (self.types.enumeration(id) orelse return error.UnsupportedIrOperation).alignment,
+            .pointer, .many_pointer => 8,
+            .optional, .fallible, .fallible_optional => blk: {
+                const payload_ty = wrapperPayloadType(ty) orelse return error.UnsupportedIrOperation;
+                break :blk @max(try self.alignOf(payload_ty), 1);
+            },
+        };
+    }
+
+    fn slotSize(self: *const Emitter, ty: sema.ScalarType) EmitError!usize {
+        const size = try self.sizeOf(ty);
+        return (size + 7) & ~@as(usize, 7);
+    }
 };
 
 /// Rodata message offsets, assigned per emitObject call (single-threaded
 /// emitter; the CLI and tests are sequential).
 var rodata_offsets: [4]u32 = .{ 0, 0, 0, 0 };
+var rodata_oom: u32 = 0;
+var rodata_newline: u32 = 0;
+var rodata_rb: u32 = 0;
+var rodata_wb: u32 = 0;
+var rodata_invalid_path: u32 = 0;
+var rodata_openfail_suffix: u32 = 0;
+var rodata_empty: u32 = 0;
+var refl_names_off: u32 = 0;
+var refl_names_data_off: u32 = 0;
+var refl_sizes_off: u32 = 0;
+var refl_counts_off: u32 = 0;
+var refl_starts_off: u32 = 0;
+var refl_fields_off: u32 = 0;
+var refl_string_off: u32 = 0;
+var refl_named_count: u64 = 0;
+var refl_total_count: u64 = 0;
+
+const libc_names = [_][]const u8{ "fopen", "fseek", "ftell", "fread", "fwrite", "fclose", "memchr", "strlen" };
+
+fn scanDefinedExterns(module: *const ir.Module) [6]bool {
+    var needs: [6]bool = @splat(false);
+    const program = module.program;
+    for (module.procedures) |entry| {
+        if (entry.body != null) continue;
+        const name = program.forest.spelling(entry.declaration);
+        const node = program.forest.child(entry.declaration);
+        const parts = program.forest.children(node);
+        const params = program.forest.children(parts[0]);
+        const param_ty = if (params.len >= 1) program.checked.typeOf(params[0]) else null;
+        const result_ty = if (parts.len == 3) program.checked.typeOf(parts[1]) else null;
+        const is_string_param = param_ty != null and param_ty.? == .string;
+        const is_bytes_param = param_ty != null and param_ty.? == .slice and blk: {
+            const elem = program.checked.record_types.sliceElement(param_ty.?.slice) orelse break :blk false;
+            break :blk std.meta.eql(sema.fieldType(program.checked.record_types, elem) orelse break :blk false, .{ .integer = .u8 });
+        };
+        if (std.mem.eql(u8, name, "read_text") and is_string_param and result_ty != null and result_ty.? == .fallible and result_ty.?.fallible == .string) needs[0] = true;
+        if (std.mem.eql(u8, name, "write_text") and params.len == 2 and is_string_param and
+            program.checked.typeOf(params[1]) != null and program.checked.typeOf(params[1]).? == .string and
+            result_ty != null and result_ty.? == .fallible) needs[1] = true;
+        if (std.mem.eql(u8, name, "print_text") and is_string_param) needs[2] = true;
+        if (std.mem.eql(u8, name, "print_bytes") and is_bytes_param) needs[3] = true;
+        if (std.mem.eql(u8, name, "eprint_text") and is_string_param) needs[4] = true;
+        if (std.mem.eql(u8, name, "eprint_bytes") and is_bytes_param) needs[5] = true;
+    }
+    return needs;
+}
 var rodata_true: u32 = 0;
 var rodata_false: u32 = 0;
 var rodata_minus: u32 = 0;
@@ -147,6 +424,12 @@ const FuncGen = struct {
     code: FuncCode = .{},
     local_disp: []i32,
     value_disp: []i32,
+    /// Incoming-register spills (6 x 8 bytes at frame bottom) and the saved
+    /// sret pointer slot, allocated before locals/values.
+    param_spill_disp: []i32 = &.{},
+    sret_disp: ?i32 = null,
+    frame_total: i32 = 0,
+    rodata: *std.ArrayList(u8) = undefined,
     block_pos: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     trap_stub: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     param_counter: usize = 0,
@@ -157,6 +440,7 @@ const FuncGen = struct {
         self.code.deinit(a);
         self.block_pos.deinit(a);
         self.trap_stub.deinit(a);
+        if (self.param_spill_disp.len != 0) a.free(self.param_spill_disp);
         a.free(self.local_disp);
         a.free(self.value_disp);
     }
@@ -210,6 +494,69 @@ const FuncGen = struct {
         try self.rex(true, reg, .rbp);
         try self.b(0x89);
         try self.memModrm(reg, disp);
+    }
+    fn baseMod(self: *FuncGen, base: Reg, disp: i32) EmitError!void {
+        if (disp == 0 and base != .rbp) {
+            try self.modrm(0, .rax, base.low());
+        } else if (disp >= -128 and disp <= 127) {
+            try self.modrm(1, .rax, base.low());
+            try self.b(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            try self.modrm(2, .rax, base.low());
+            try self.imm32(disp);
+        }
+    }
+    fn loadBaseDisp(self: *FuncGen, reg: Reg, base: Reg, disp: i32) EmitError!void {
+        try self.rex(true, reg, base);
+        try self.b(0x8b);
+        // baseMod writes modrm with .rax as placeholder reg; rewrite reg field:
+        const saved = self.code.bytes.items.len;
+        try self.baseMod(base, disp);
+        // Patch the reg field of the modrm just emitted.
+        const modrm_at = saved;
+        const rm_bits = self.code.bytes.items[modrm_at] & 0x07;
+        self.code.bytes.items[modrm_at] = (self.code.bytes.items[modrm_at] & 0xc0) | (@as(u8, @intCast(@backingInt(reg) & 7)) << 3) | rm_bits;
+    }
+    fn storeBaseDisp(self: *FuncGen, base: Reg, disp: i32, reg: Reg) EmitError!void {
+        try self.rex(true, reg, base);
+        try self.b(0x89);
+        const at = self.code.bytes.items.len;
+        try self.baseMod(base, disp);
+        const rm_bits = self.code.bytes.items[at] & 0x07;
+        self.code.bytes.items[at] = (self.code.bytes.items[at] & 0xc0) | (@as(u8, @intCast(@backingInt(reg) & 7)) << 3) | rm_bits;
+    }
+    fn leaBaseDisp(self: *FuncGen, reg: Reg, base: Reg, disp: i32) EmitError!void {
+        try self.rex(true, reg, base);
+        try self.b(0x8d);
+        const at = self.code.bytes.items.len;
+        try self.baseMod(base, disp);
+        const rm_bits = self.code.bytes.items[at] & 0x07;
+        self.code.bytes.items[at] = (self.code.bytes.items[at] & 0xc0) | (@as(u8, @intCast(@backingInt(reg) & 7)) << 3) | rm_bits;
+    }
+    fn leaBss(self: *FuncGen, reg: Reg, bss_offset: u32) EmitError!void {
+        try self.rex(true, reg, .rbp);
+        try self.b(0x8d);
+        try self.modrm(0, reg, 5);
+        _ = try self.patch(.bss_lea, bss_offset);
+    }
+    fn leaSlot(self: *FuncGen, reg: Reg, disp: i32) EmitError!void {
+        try self.rex(true, reg, .rbp);
+        try self.b(0x8d);
+        try self.memModrm(reg, disp);
+    }
+    /// memcpy(dst-slot, srcReg-as-pointer, len): rdi=dst, rsi=src, rdx=len.
+    fn callMemcpyFromReg(self: *FuncGen, dst_disp: i32, src_reg: Reg, len: usize) EmitError!void {
+        try self.leaSlot(.rdi, dst_disp);
+        try self.movRegReg(.rsi, src_reg);
+        try self.movRegImm(.rdx, len);
+        try self.callPatch(.memcpy_call, 0);
+    }
+    /// memcpy(dst-reg-as-pointer loaded from slot dispSrc, src slot disp, len).
+    fn callMemcpySlots(self: *FuncGen, dst_reg: Reg, src_disp: i32, len: usize) EmitError!void {
+        try self.movRegReg(.rdi, dst_reg);
+        try self.leaSlot(.rsi, src_disp);
+        try self.movRegImm(.rdx, len);
+        try self.callPatch(.memcpy_call, 0);
     }
     fn regReg(self: *FuncGen, opcode: u8, dst: Reg, src: Reg) EmitError!void {
         try self.rex(true, src, dst);
@@ -357,9 +704,268 @@ const FuncGen = struct {
     }
 
     fn setccFromFlags(self: *FuncGen, cc: u8) EmitError!void {
-        // setcc al; mov eax, eax
+        // mov eax, 0 (does not affect flags; xor would): setcc only writes
+        // al, so the upper bits must be cleared without touching flags.
+        try self.bs(&.{ 0xb8, 0x00, 0x00, 0x00, 0x00 });
         try self.bs(&.{ 0x0f, 0x90 + cc, 0xc0 });
-        try self.bs(&.{ 0x89, 0xc0 });
+    }
+
+    fn memModrmBase(self: *FuncGen, reg: Reg, base: Reg, disp: i32) EmitError!void {
+        if (disp == 0 and base != .rbp) {
+            try self.modrm(0, reg, base.low());
+        } else if (disp >= -128 and disp <= 127) {
+            try self.modrm(1, reg, base.low());
+            try self.b(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            try self.modrm(2, reg, base.low());
+            try self.imm32(disp);
+        }
+    }
+    fn rexOnlyB(self: *FuncGen, breg: Reg) EmitError!void {
+        try self.b(0x40 | @as(u8, @intCast(@backingInt(breg) >> 3)));
+    }
+    /// Load a scalar-typed value from [rbp+disp] into reg, extending to 64 bits.
+    fn loadTypedDisp(self: *FuncGen, reg: Reg, disp: i32, ty: sema.ScalarType) EmitError!void {
+        if (ty == .unit) {
+            try self.xorZero(reg);
+            return;
+        }
+        const size = try self.emitter.sizeOf(ty);
+        const signed = if (integerInfo(ty)) |info| info.signed else false;
+        switch (size) {
+            1 => {
+                try self.rex(true, reg, .rbp);
+                try self.bs(&.{ 0x0f, if (signed) 0xbe else 0xb6 });
+                try self.memModrm(reg, disp);
+            },
+            2 => {
+                try self.rex(true, reg, .rbp);
+                try self.bs(&.{ 0x0f, if (signed) 0xbf else 0xb7 });
+                try self.memModrm(reg, disp);
+            },
+            4 => {
+                if (signed) {
+                    try self.rex(true, reg, .rbp);
+                    try self.b(0x63);
+                    try self.memModrm(reg, disp);
+                } else {
+                    try self.rexOnlyB(reg);
+                    try self.b(0x89);
+                    // mov reg32, [rbp+disp] -- opcode is 8B, fix the 89 above:
+                    self.code.bytes.items[self.code.bytes.items.len - 1] = 0x8b;
+                    try self.memModrm(reg, disp);
+                }
+            },
+            else => try self.loadSlot(reg, disp),
+        }
+    }
+    /// Load a scalar-typed value from [base+disp] into reg.
+    fn loadTypedBase(self: *FuncGen, reg: Reg, base: Reg, disp: i32, ty: sema.ScalarType) EmitError!void {
+        if (base == .rbp) return self.loadTypedDisp(reg, disp, ty);
+        if (ty == .unit) {
+            try self.xorZero(reg);
+            return;
+        }
+        const size = try self.emitter.sizeOf(ty);
+        const signed = if (integerInfo(ty)) |info| info.signed else false;
+        switch (size) {
+            1 => {
+                try self.rex(true, reg, base);
+                try self.bs(&.{ 0x0f, if (signed) 0xbe else 0xb6 });
+                try self.memModrmBase(reg, base, disp);
+            },
+            2 => {
+                try self.rex(true, reg, base);
+                try self.bs(&.{ 0x0f, if (signed) 0xbf else 0xb7 });
+                try self.memModrmBase(reg, base, disp);
+            },
+            4 => {
+                if (signed) {
+                    try self.rex(true, reg, base);
+                    try self.b(0x63);
+                    try self.memModrmBase(reg, base, disp);
+                } else {
+                    try self.b(0x40 | (@as(u8, @intCast(@backingInt(reg) >> 3)) << 2) | @as(u8, @intCast(@backingInt(base) >> 3)));
+                    try self.b(0x8b);
+                    try self.memModrmBase(reg, base, disp);
+                }
+            },
+            else => try self.loadBaseDisp(reg, base, disp),
+        }
+    }
+    /// Store low bytes of rax (canonical) to [rbp+disp] at ty's width.
+    fn storeTypedDisp(self: *FuncGen, disp: i32, ty: sema.ScalarType) EmitError!void {
+        const size = try self.emitter.sizeOf(ty);
+        switch (size) {
+            1 => {
+                try self.b(0x88);
+                try self.memModrm(.rax, disp);
+            },
+            2 => {
+                try self.bs(&.{ 0x66, 0x89 });
+                try self.memModrm(.rax, disp);
+            },
+            4 => {
+                try self.b(0x89);
+                try self.memModrm(.rax, disp);
+            },
+            else => try self.storeSlot(disp, .rax),
+        }
+    }
+    /// Store low bytes of srcReg to [base+disp] at ty's width.
+    fn storeTypedBase(self: *FuncGen, base: Reg, disp: i32, ty: sema.ScalarType, src: Reg) EmitError!void {
+        const size = try self.emitter.sizeOf(ty);
+        switch (size) {
+            1 => {
+                if (@backingInt(src) >= 8) try self.rexOnlyB(src);
+                try self.b(0x88);
+                try self.memModrmBase(src, base, disp);
+            },
+            2 => {
+                try self.b(0x66);
+                if (@backingInt(src) >= 8) try self.rexOnlyB(src);
+                try self.b(0x89);
+                try self.memModrmBase(src, base, disp);
+            },
+            4 => {
+                if (@backingInt(src) >= 8) try self.rexOnlyB(src);
+                try self.b(0x89);
+                try self.memModrmBase(src, base, disp);
+            },
+            else => try self.storeBaseDisp(base, disp, src),
+        }
+    }
+    fn scaleReg(self: *FuncGen, reg: Reg, scale: usize) EmitError!void {
+        if (scale <= 1) return;
+        if (std.math.isPowerOfTwo(scale)) {
+            try self.rex(true, .rax, reg);
+            try self.b(0xc1);
+            try self.modrm(3, .rsp, reg.low()); // shl reg, k (/4 == rsp's code)
+            try self.b(@as(u8, @intCast(@ctz(scale))));
+            return;
+        }
+        // reg *= scale via rdx scratch: mov rdx, scale; imul reg, rdx
+        try self.movRegImm(.rdx, scale);
+        try self.rex(true, reg, .rdx);
+        try self.bs(&.{ 0x0f, 0xaf });
+        try self.modrm(3, reg, Reg.rdx.low());
+    }
+    fn zeroSlot(self: *FuncGen, value_id: ir.ValueId, ty: sema.ScalarType) EmitError!void {
+        try self.leaSlot(.rdi, self.value_disp[value_id]);
+        try self.xorZero(.rsi);
+        try self.movRegImm(.rdx, try self.emitter.sizeOf(ty));
+        try self.callPatch(.memset_call, 0);
+    }
+    fn copyToSlot(self: *FuncGen, dst_disp: i32, src_disp: i32, size: usize) EmitError!void {
+        try self.leaSlot(.rdi, dst_disp);
+        try self.leaSlot(.rsi, src_disp);
+        try self.movRegImm(.rdx, size);
+        try self.callPatch(.memcpy_call, 0);
+    }
+    fn copySlotFromPtrReg(self: *FuncGen, dst_id: ir.ValueId, src_reg: Reg, size: usize) EmitError!void {
+        try self.leaSlot(.rdi, self.value_disp[dst_id]);
+        try self.movRegReg(.rsi, src_reg);
+        try self.movRegImm(.rdx, size);
+        try self.callPatch(.memcpy_call, 0);
+    }
+    /// Store operand `value` (in its slot) to [rbp+disp] at ty.
+    fn storeValueToDisp(self: *FuncGen, disp: i32, ty: sema.ScalarType, value: ir.ValueId) EmitError!void {
+        if (isByPointer(ty)) {
+            try self.copyToSlot(disp, self.value_disp[value], try self.emitter.sizeOf(ty));
+        } else {
+            try self.loadValue(.rax, value);
+            try self.storeTypedDisp(disp, ty);
+        }
+    }
+    /// Store operand `value` to [ptrReg] at ty. ptrReg must survive until the
+    /// memcpy args are set (by-pointer path moves it into rdi first).
+    fn storeValueToPtrReg(self: *FuncGen, ptr_reg: Reg, ty: sema.ScalarType, value: ir.ValueId) EmitError!void {
+        if (isByPointer(ty)) {
+            try self.movRegReg(.rdi, ptr_reg);
+            try self.leaSlot(.rsi, self.value_disp[value]);
+            try self.movRegImm(.rdx, try self.emitter.sizeOf(ty));
+            try self.callPatch(.memcpy_call, 0);
+        } else {
+            try self.loadValue(.rcx, value);
+            try self.storeTypedBase(ptr_reg, 0, ty, .rcx);
+        }
+    }
+    /// Load from [rbp+disp] at ty into value slot id.
+    fn loadFromDisp(self: *FuncGen, id: ir.ValueId, disp: i32, ty: sema.ScalarType) EmitError!void {
+        if (isByPointer(ty)) {
+            try self.copyToSlot(self.value_disp[id], disp, try self.emitter.sizeOf(ty));
+        } else {
+            try self.loadTypedDisp(.rax, disp, ty);
+            try self.storeRax(id);
+        }
+    }
+    /// Load from [ptrReg] at ty into value slot id.
+    fn loadFromPtrReg(self: *FuncGen, id: ir.ValueId, ptr_reg: Reg, ty: sema.ScalarType) EmitError!void {
+        if (isByPointer(ty)) {
+            try self.copySlotFromPtrReg(id, ptr_reg, try self.emitter.sizeOf(ty));
+        } else {
+            try self.loadTypedBase(.rax, ptr_reg, 0, ty);
+            try self.storeRax(id);
+        }
+    }
+    fn scalarTypeOf(self: *const FuncGen, id: ir.ValueId) sema.ScalarType {
+        return self.body.instructions[id].ty;
+    }
+    fn indexedElemType(self: *const FuncGen, base_ty: sema.ScalarType) EmitError!sema.ScalarType {
+        const types = self.emitter.types;
+        return switch (base_ty) {
+            .string => .{ .integer = .u8 },
+            .slice => |id| sema.fieldType(types, types.sliceElement(id) orelse return error.InvalidIr) orelse return error.UnsupportedIrOperation,
+            .array => |id| blk: {
+                const layout = types.array(id) orelse return error.InvalidIr;
+                break :blk sema.fieldType(types, layout.ty.element) orelse return error.UnsupportedIrOperation;
+            },
+            .many_pointer => |id| blk: {
+                const pointer = types.pointer(@backingInt(id)) orelse return error.InvalidIr;
+                break :blk sema.fieldType(types, pointer.pointee) orelse return error.UnsupportedIrOperation;
+            },
+            .pointer => |id| blk: {
+                const pointer = types.pointer(@backingInt(id)) orelse return error.InvalidIr;
+                break :blk sema.fieldType(types, pointer.pointee) orelse return error.UnsupportedIrOperation;
+            },
+            else => return error.UnsupportedIrOperation,
+        };
+    }
+    /// Load base pointer (string/slice header ptr, array slot addr, or pointer
+    /// value) into rax.
+    fn loadBasePtr(self: *FuncGen, base: ir.ValueId) EmitError!void {
+        const base_ty = self.scalarTypeOf(base);
+        switch (base_ty) {
+            .string, .slice => try self.loadSlot(.rax, self.value_disp[base]),
+            .array => try self.leaSlot(.rax, self.value_disp[base]),
+            .many_pointer, .pointer => try self.loadValue(.rax, base),
+            else => return error.UnsupportedIrOperation,
+        }
+    }
+    /// Load length of string/slice/array into rcx.
+    fn loadLength(self: *FuncGen, base: ir.ValueId) EmitError!void {
+        const base_ty = self.scalarTypeOf(base);
+        switch (base_ty) {
+            .string, .slice => try self.loadSlot(.rcx, self.value_disp[base] + 8),
+            .array => |id| {
+                const layout = self.emitter.types.array(id) orelse return error.InvalidIr;
+                try self.movRegImm(.rcx, layout.ty.len);
+            },
+            else => return error.UnsupportedIrOperation,
+        }
+    }
+    fn boundsCheck(self: *FuncGen, base: ir.ValueId, subscript: ir.ValueId) EmitError!void {
+        try self.loadValue(.rax, subscript);
+        try self.loadLength(base);
+        try self.cmpReg(.rax, .rcx);
+        try self.trapCond(0x3, .bounds); // jae
+    }
+    /// rax = basePtr + subscript*elemSize (bounds checking is the caller's job).
+    fn elemPtr(self: *FuncGen, base: ir.ValueId, subscript: ir.ValueId, elem_ty: sema.ScalarType) EmitError!void {
+        try self.loadBasePtr(base);
+        try self.loadValue(.rcx, subscript);
+        try self.scaleReg(.rcx, try self.emitter.sizeOf(elem_ty));
+        try self.regReg(0x01, .rax, .rcx);
     }
 
     fn emitInstruction(self: *FuncGen, id: ir.ValueId, instruction: ir.Instruction) EmitError!void {
@@ -373,18 +979,38 @@ const FuncGen = struct {
                 try self.storeRax(id);
             },
             .parameter => {
-                const reg = arg_regs[self.param_counter];
+                // Incoming registers were spilled in the prologue, so calls
+                // made while materializing earlier by-pointer parameters
+                // cannot clobber later ones.
+                const index = self.param_counter;
                 self.param_counter += 1;
-                try self.extendReg(reg, instruction.ty);
-                try self.storeSlot(self.value_disp[id], reg);
+                const spill = self.param_spill_disp[index + @intFromBool(self.sret_disp != null)];
+                if (isByPointer(instruction.ty)) {
+                    try self.loadSlot(.rcx, spill);
+                    try self.callMemcpyFromReg(self.value_disp[id], .rcx, try self.emitter.sizeOf(instruction.ty));
+                } else {
+                    try self.loadSlot(.rax, spill);
+                    try self.extendReg(.rax, instruction.ty);
+                    try self.storeRax(id);
+                }
             },
             .load_local => |local| {
-                try self.loadSlot(.rax, self.local_disp[local]);
-                try self.storeRax(id);
+                const local_ty = self.body.locals[local].ty;
+                if (isByPointer(local_ty)) {
+                    try self.copyToSlot(self.value_disp[id], self.local_disp[local], try self.emitter.sizeOf(local_ty));
+                } else {
+                    try self.loadSlot(.rax, self.local_disp[local]);
+                    try self.storeRax(id);
+                }
             },
             .store_local => |store| {
-                try self.loadValue(.rax, store.value);
-                try self.storeSlot(self.local_disp[store.local], .rax);
+                const local_ty = self.body.locals[store.local].ty;
+                if (isByPointer(local_ty)) {
+                    try self.copyToSlot(self.local_disp[store.local], self.value_disp[store.value], try self.emitter.sizeOf(local_ty));
+                } else {
+                    try self.loadValue(.rax, store.value);
+                    try self.storeSlot(self.local_disp[store.local], .rax);
+                }
             },
             .add, .sub, .mul => |operands| {
                 const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
@@ -485,11 +1111,38 @@ const FuncGen = struct {
                 try self.storeRax(id);
             },
             .equal, .not_equal => |operands| {
-                try self.loadValue(.rax, operands[0]);
-                try self.loadValue(.rcx, operands[1]);
-                try self.cmpReg(.rax, .rcx);
-                try self.setccFromFlags(if (instruction.operation == .equal) 0x4 else 0x5);
-                try self.storeRax(id);
+                const a_ty = self.scalarTypeOf(operands[0]);
+                if (a_ty == .string) {
+                    const false_label = self.next_label;
+                    self.next_label += 1;
+                    const store_label = self.next_label;
+                    self.next_label += 1;
+                    try self.loadSlot(.rdx, self.value_disp[operands[0]] + 8);
+                    try self.loadSlot(.rcx, self.value_disp[operands[1]] + 8);
+                    try self.cmpReg(.rdx, .rcx);
+                    try self.jccPatch(0x5, .label, false_label); // jne len mismatch
+                    try self.loadSlot(.rdi, self.value_disp[operands[0]]);
+                    try self.loadSlot(.rsi, self.value_disp[operands[1]]);
+                    try self.callPatch(.memcmp_call, 0);
+                    try self.testReg(.rax);
+                    try self.jccPatch(0x5, .label, false_label); // jne bytes differ
+                    try self.movRegImm(.rax, 1);
+                    try self.jmpPatch(.label, store_label);
+                    try self.code.labels.put(self.emitter.allocator, false_label, self.pos());
+                    try self.xorZero(.rax);
+                    try self.code.labels.put(self.emitter.allocator, store_label, self.pos());
+                    if (instruction.operation == .not_equal) {
+                        try self.movRegImm(.rcx, 1);
+                        try self.regReg(0x31, .rax, .rcx);
+                    }
+                    try self.storeRax(id);
+                } else if (isScalarSubset(a_ty)) {
+                    try self.loadValue(.rax, operands[0]);
+                    try self.loadValue(.rcx, operands[1]);
+                    try self.cmpReg(.rax, .rcx);
+                    try self.setccFromFlags(if (instruction.operation == .equal) 0x4 else 0x5);
+                    try self.storeRax(id);
+                } else return error.UnsupportedIrOperation;
             },
             .numeric_cast => |operand| {
                 const dst = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
@@ -501,25 +1154,327 @@ const FuncGen = struct {
             .call => |call| {
                 const emitter = self.emitter;
                 const args = self.body.operands[call.arguments.start..][0..call.arguments.count];
-                if (args.len > arg_regs.len) return error.UnsupportedIrOperation;
+                const entry_index = emitter.entryIndex(call.declaration) orelse return error.InvalidIr;
+                const entry = emitter.module.procedures[entry_index];
+                const sig = try emitter.signatureFor(entry);
+                if (sig.count != args.len) return error.InvalidIr;
+                const sret = if (sig.result) |ty| isByPointer(ty) else false;
+                var reg_index: usize = 0;
+                if (sret) {
+                    // The result value's own slot is the sret destination.
+                    try self.leaSlot(arg_regs[0], self.value_disp[id]);
+                    reg_index = 1;
+                }
+                if (reg_index + args.len > arg_regs.len) return error.UnsupportedIrOperation;
                 var i: usize = args.len;
                 while (i > 0) {
                     i -= 1;
-                    try self.loadValue(arg_regs[i], args[i]);
+                    const reg = arg_regs[reg_index + i];
+                    if (isByPointer(sig.params[i])) {
+                        try self.leaSlot(reg, self.value_disp[args[i]]);
+                    } else {
+                        try self.loadValue(reg, args[i]);
+                    }
                 }
-                const entry_index = emitter.entryIndex(call.declaration) orelse return error.InvalidIr;
-                const entry = emitter.module.procedures[entry_index];
-                if (entry.body != null) {
+                // Defined-natively externals (read_text etc.) are appended as
+                // helper functions; route to them by spelling.
+                const spelling = emitter.module.program.forest.spelling(entry.declaration);
+                if (emitter.nativeExtIndex(spelling)) |helper_index| {
+                    try self.callPatch(.func_call, @intCast(helper_index));
+                } else if (entry.body != null) {
                     try self.callPatch(.func_call, @intCast(emitter.body_ordinals[entry_index].?));
                 } else {
-                    // External: PC32 relocation patched at module layout time
-                    // against the extern's symbol index (recorded by name order).
                     try self.b(0xe8);
                     const at = self.pos();
                     try self.imm32(0);
                     try self.code.patches.append(emitter.allocator, .{ .pos = at, .kind = .func_call, .target = @intCast(entry_index + FuncGen.extern_bias) });
                 }
-                if (instruction.ty != .unit) try self.storeRax(id);
+                if (!sret and instruction.ty != .unit) try self.storeRax(id);
+            },
+            .string => |range| {
+                const bytes = self.body.string_bytes[range.start..][0..range.count];
+                const offset = blk: {
+                    const rodata = self.rodata;
+                    const off: u32 = @intCast(rodata.items.len);
+                    try rodata.appendSlice(self.emitter.allocator, bytes);
+                    break :blk off;
+                };
+                try self.leaRodata(.rax, offset);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.movRegImm(.rax, range.count);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .record => |record| {
+                try self.zeroSlot(id, instruction.ty);
+                const descriptor = self.emitter.types.record(record.type_id) orelse return error.InvalidIr;
+                const fields = self.body.operands[record.fields.start..][0..record.fields.count];
+                for (fields, descriptor.fields) |operand, field| {
+                    const field_ty = sema.fieldType(self.emitter.types, field.type_id) orelse return error.UnsupportedIrOperation;
+                    try self.storeValueToDisp(self.value_disp[id] + @as(i32, @intCast(field.offset)), field_ty, operand);
+                }
+            },
+            .array => |range| {
+                try self.zeroSlot(id, instruction.ty);
+                const elem_ty = try self.indexedElemType(instruction.ty);
+                const elem_size = try self.emitter.sizeOf(elem_ty);
+                const elements = self.body.operands[range.start..][0..range.count];
+                for (elements, 0..) |operand, index| {
+                    try self.storeValueToDisp(self.value_disp[id] + @as(i32, @intCast(index * elem_size)), elem_ty, operand);
+                }
+            },
+            .enumeration => |enumeration| {
+                try self.zeroSlot(id, instruction.ty);
+                const layout = self.emitter.types.enumeration(enumeration.type_id) orelse return error.InvalidIr;
+                const tag_ty = sema.fieldType(self.emitter.types, layout.tag_type) orelse return error.UnsupportedIrOperation;
+                try self.movRegImm(.rax, enumeration.variant);
+                try self.storeTypedDisp(self.value_disp[id], tag_ty);
+                const variant = layout.variants[enumeration.variant];
+                const payload = self.body.operands[enumeration.payload.start..][0..enumeration.payload.count];
+                for (payload, variant.fields) |operand, field| {
+                    const field_ty = sema.fieldType(self.emitter.types, field.type_id) orelse return error.UnsupportedIrOperation;
+                    try self.storeValueToDisp(self.value_disp[id] + @as(i32, @intCast(layout.payload_offset + field.offset)), field_ty, operand);
+                }
+            },
+            .variant_is => |variant| {
+                const layout = self.emitter.types.enumeration(self.scalarTypeOf(variant.value).enumeration) orelse return error.InvalidIr;
+                const tag_ty = sema.fieldType(self.emitter.types, layout.tag_type) orelse return error.UnsupportedIrOperation;
+                try self.loadTypedDisp(.rax, self.value_disp[variant.value], tag_ty);
+                try self.movRegImm(.rcx, variant.variant);
+                try self.cmpReg(.rax, .rcx);
+                try self.setccFromFlags(0x4);
+                try self.storeRax(id);
+            },
+            .enum_payload => |payload| {
+                const layout = self.emitter.types.enumeration(self.scalarTypeOf(payload.value).enumeration) orelse return error.InvalidIr;
+                const tag_ty = sema.fieldType(self.emitter.types, layout.tag_type) orelse return error.UnsupportedIrOperation;
+                // rax := address of the matching variant's field, selected by tag.
+                try self.loadTypedDisp(.r8, self.value_disp[payload.value], tag_ty);
+                try self.leaSlot(.rax, self.value_disp[payload.value] + @as(i32, @intCast(layout.payload_offset)));
+                for (layout.variants, 0..) |variant, variant_index| {
+                    if (payload.index >= variant.fields.len) continue;
+                    const skip_label = self.next_label;
+                    self.next_label += 1;
+                    try self.movRegImm(.rcx, variant_index);
+                    try self.cmpReg(.r8, .rcx);
+                    try self.jccPatch(0x5, .label, skip_label); // jne next
+                    try self.leaSlot(.rax, self.value_disp[payload.value] + @as(i32, @intCast(layout.payload_offset + variant.fields[payload.index].offset)));
+                    try self.code.labels.put(self.emitter.allocator, skip_label, self.pos());
+                }
+                try self.loadFromPtrReg(id, .rax, instruction.ty);
+            },
+            .field => |access| {
+                const base_ty = self.scalarTypeOf(access.base);
+                if (base_ty != .record) return error.UnsupportedIrOperation;
+                const descriptor = self.emitter.types.record(base_ty.record) orelse return error.InvalidIr;
+                try self.loadFromDisp(id, self.value_disp[access.base] + @as(i32, @intCast(descriptor.fields[access.index].offset)), instruction.ty);
+            },
+            .field_update => |update| {
+                const base_ty = self.scalarTypeOf(update.base);
+                if (base_ty != .record) return error.UnsupportedIrOperation;
+                const descriptor = self.emitter.types.record(base_ty.record) orelse return error.InvalidIr;
+                try self.copyToSlot(self.value_disp[id], self.value_disp[update.base], try self.emitter.sizeOf(base_ty));
+                const field_ty = sema.fieldType(self.emitter.types, descriptor.fields[update.index].type_id) orelse return error.UnsupportedIrOperation;
+                try self.storeValueToDisp(self.value_disp[id] + @as(i32, @intCast(descriptor.fields[update.index].offset)), field_ty, update.value);
+            },
+            .length => |operand| {
+                try self.loadLength(operand);
+                try self.movRegReg(.rax, .rcx);
+                try self.storeRax(id);
+            },
+            .index => |access| {
+                const base_ty = self.scalarTypeOf(access.base);
+                const elem_ty = try self.indexedElemType(base_ty);
+                if (base_ty == .slice or base_ty == .array or base_ty == .string) {
+                    try self.boundsCheck(access.base, access.subscript);
+                }
+                try self.elemPtr(access.base, access.subscript, elem_ty);
+                try self.loadFromPtrReg(id, .rax, elem_ty);
+            },
+            .subslice => |slice| {
+                const base_ty = self.scalarTypeOf(slice.base);
+                const elem_ty = try self.indexedElemType(base_ty);
+                try self.loadValue(.rax, slice.begin);
+                try self.loadValue(.rcx, slice.end);
+                try self.cmpReg(.rax, .rcx);
+                try self.trapCond(0x7, .bounds); // ja begin>end
+                try self.loadValue(.rdx, slice.begin); // save begin
+                try self.loadValue(.r8, slice.end); // save end
+                try self.loadLength(slice.base); // rcx = len
+                try self.cmpReg(.r8, .rcx);
+                try self.trapCond(0x7, .bounds); // ja end>len
+                try self.elemPtr(slice.base, slice.begin, elem_ty);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.movRegReg(.rax, .r8);
+                try self.regReg(0x29, .rax, .rdx); // len = end - begin
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .fill_slice => |fill| {
+                const elem_ty = try self.indexedElemType(instruction.ty);
+                const elem_size = try self.emitter.sizeOf(elem_ty);
+                try self.loadValue(.rax, fill.count);
+                try self.scaleReg(.rax, elem_size);
+                try self.movRegReg(.rdi, .rax);
+                try self.movRegImm(.rsi, try self.emitter.alignOf(elem_ty));
+                try self.callPatch(.arena_alloc_call, 0);
+                try self.storeSlot(self.value_disp[id], .rax);
+                // ko_fill(dst, initial_slot, count, elem_size)
+                try self.movRegReg(.rdi, .rax);
+                try self.leaSlot(.rsi, self.value_disp[fill.initial]);
+                try self.loadValue(.rdx, fill.count);
+                try self.movRegImm(.rcx, elem_size);
+                try self.callPatch(.fill_call, 0);
+                try self.loadValue(.rax, fill.count);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .raw_data => |operand| {
+                try self.loadSlot(.rax, self.value_disp[operand]);
+                try self.storeRax(id);
+            },
+            .slice_from_parts => |view| {
+                try self.loadValue(.rax, view.pointer);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.loadValue(.rax, view.count);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .array_view => |local| {
+                const local_ty = self.body.locals[local].ty;
+                const layout = self.emitter.types.array(local_ty.array) orelse return error.InvalidIr;
+                try self.leaSlot(.rax, self.local_disp[local]);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.movRegImm(.rax, layout.ty.len);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .address_of => |local| {
+                try self.leaSlot(.rax, self.local_disp[local]);
+                try self.storeRax(id);
+            },
+            .address_field => |address| {
+                var cur_ty = self.body.locals[address.local].ty;
+                var total: i32 = 0;
+                for (self.body.field_paths[address.fields.start..][0..address.fields.count]) |field_index| {
+                    if (cur_ty != .record) return error.UnsupportedIrOperation;
+                    const descriptor = self.emitter.types.record(cur_ty.record) orelse return error.InvalidIr;
+                    total += @intCast(descriptor.fields[field_index].offset);
+                    cur_ty = sema.fieldType(self.emitter.types, descriptor.fields[field_index].type_id) orelse return error.UnsupportedIrOperation;
+                }
+                try self.leaSlot(.rax, self.local_disp[address.local] + total);
+                try self.storeRax(id);
+            },
+            .address_index => |access| {
+                const base_ty = self.scalarTypeOf(access.base);
+                const elem_ty = try self.indexedElemType(base_ty);
+                if (base_ty == .slice or base_ty == .array) {
+                    try self.boundsCheck(access.base, access.subscript);
+                }
+                try self.elemPtr(access.base, access.subscript, elem_ty);
+                try self.storeRax(id);
+            },
+            .dereference => |operand| {
+                try self.loadValue(.rax, operand);
+                try self.loadFromPtrReg(id, .rax, instruction.ty);
+            },
+            .check_pointer_write => |operand| {
+                try self.loadValue(.rax, operand);
+                try self.testReg(.rax);
+                try self.trapCond(0x4, .bounds); // je null
+                try self.storeRax(id);
+            },
+            .store_pointer => |store| {
+                try self.loadValue(.rax, store.pointer);
+                try self.storeValueToPtrReg(.rax, self.scalarTypeOf(store.value), store.value);
+            },
+            .check_index_write => |access| {
+                const base_ty = self.scalarTypeOf(access.base);
+                if (base_ty == .slice or base_ty == .array or base_ty == .string) {
+                    try self.boundsCheck(access.base, access.subscript);
+                }
+                try self.copyToSlot(self.value_disp[id], self.value_disp[access.base], try self.emitter.sizeOf(base_ty));
+            },
+            .store_index => |store| {
+                const base_ty = self.scalarTypeOf(store.base);
+                const elem_ty = try self.indexedElemType(base_ty);
+                if (base_ty == .slice or base_ty == .array) {
+                    try self.boundsCheck(store.base, store.subscript);
+                }
+                try self.elemPtr(store.base, store.subscript, elem_ty);
+                try self.storeValueToPtrReg(.rax, elem_ty, store.value);
+            },
+            .array_update => |update| {
+                const base_ty = self.scalarTypeOf(update.base);
+                const elem_ty = try self.indexedElemType(base_ty);
+                try self.elemPtr(update.base, update.subscript, elem_ty);
+                try self.storeValueToPtrReg(.rax, elem_ty, update.value);
+            },
+            .failure => |operand| {
+                try self.zeroSlot(id, instruction.ty);
+                const layout = try self.emitter.wrapperLayout(instruction.ty);
+                try self.copyToSlot(self.value_disp[id] + @as(i32, @intCast(layout.payload_offset)), self.value_disp[operand], 16);
+            },
+            .absent => {
+                try self.zeroSlot(id, instruction.ty);
+            },
+            .present, .success => |operand| {
+                try self.zeroSlot(id, instruction.ty);
+                try self.movRegImm(.rax, 1);
+                try self.storeTypedDisp(self.value_disp[id], .{ .integer = .u8 });
+                const layout = try self.emitter.wrapperLayout(instruction.ty);
+                const payload_ty = wrapperPayloadType(instruction.ty) orelse return error.UnsupportedIrOperation;
+                try self.copyToSlot(self.value_disp[id] + @as(i32, @intCast(layout.payload_offset)), self.value_disp[operand], try self.emitter.sizeOf(payload_ty));
+            },
+            .try_value => |operand| {
+                const payload_ty = wrapperPayloadType(self.scalarTypeOf(operand)) orelse return error.UnsupportedIrOperation;
+                const layout = try self.emitter.wrapperLayout(self.scalarTypeOf(operand));
+                const src_disp = self.value_disp[operand] + @as(i32, @intCast(layout.payload_offset));
+                if (isByPointer(payload_ty)) {
+                    try self.copyToSlot(self.value_disp[id], src_disp, try self.emitter.sizeOf(payload_ty));
+                } else {
+                    try self.loadTypedDisp(.rax, src_disp, payload_ty);
+                    try self.storeRax(id);
+                }
+            },
+            .is_failure => |operand| {
+                try self.loadTypedDisp(.rax, self.value_disp[operand], .{ .integer = .u8 });
+                try self.testReg(.rax);
+                try self.setccFromFlags(0x4);
+                try self.storeRax(id);
+            },
+            .is_present => |operand| {
+                try self.loadTypedDisp(.rax, self.value_disp[operand], .{ .integer = .u8 });
+                try self.testReg(.rax);
+                try self.setccFromFlags(0x5);
+                try self.storeRax(id);
+            },
+            .unwrap_optional, .unwrap_success => |operand| {
+                const payload_ty = wrapperPayloadType(self.scalarTypeOf(operand)) orelse return error.UnsupportedIrOperation;
+                const layout = try self.emitter.wrapperLayout(self.scalarTypeOf(operand));
+                const src_disp = self.value_disp[operand] + @as(i32, @intCast(layout.payload_offset));
+                if (isByPointer(payload_ty)) {
+                    try self.copyToSlot(self.value_disp[id], src_disp, try self.emitter.sizeOf(payload_ty));
+                } else {
+                    try self.loadTypedDisp(.rax, src_disp, payload_ty);
+                    try self.storeRax(id);
+                }
+            },
+            .trim => |operand| {
+                try self.loadSlot(.rdi, self.value_disp[operand]);
+                try self.loadSlot(.rsi, self.value_disp[operand] + 8);
+                try self.callPatch(.trim_call, 0);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.storeSlot(self.value_disp[id] + 8, .rdx);
+            },
+            .lowercase => |operand| {
+                try self.loadSlot(.rdi, self.value_disp[operand]);
+                try self.loadSlot(.rsi, self.value_disp[operand] + 8);
+                try self.callPatch(.lowercase_call, 0);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.loadSlot(.rax, self.value_disp[operand] + 8);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
+            },
+            .bytes_to_string => |operand| {
+                try self.loadSlot(.rax, self.value_disp[operand]);
+                try self.storeSlot(self.value_disp[id], .rax);
+                try self.loadSlot(.rax, self.value_disp[operand] + 8);
+                try self.storeSlot(self.value_disp[id] + 8, .rax);
             },
             else => return error.UnsupportedIrOperation,
         }
@@ -530,8 +1485,14 @@ const FuncGen = struct {
     fn emitTerminator(self: *FuncGen, terminator: ir.Procedure.Terminator) EmitError!void {
         switch (terminator.operation) {
             .return_value => |value| {
-                try self.loadValue(.rax, value);
-                if (self.body.result_type) |ty| try self.extendReg(.rax, ty);
+                if (self.sret_disp) |disp| {
+                    const size = try self.emitter.sizeOf(self.body.result_type.?);
+                    try self.loadSlot(.rcx, disp);
+                    try self.callMemcpySlots(.rcx, self.value_disp[value], size);
+                } else {
+                    try self.loadValue(.rax, value);
+                    if (self.body.result_type) |ty| try self.extendReg(.rax, ty);
+                }
                 try self.bs(&.{ 0xc9, 0xc3 }); // leave; ret
             },
             .return_void => {
@@ -554,13 +1515,21 @@ const FuncGen = struct {
 
     fn generate(self: *FuncGen) EmitError!void {
         const allocator = self.emitter.allocator;
-        const slot_count = self.local_disp.len + self.value_disp.len;
-        const frame_size: u32 = @intCast((slot_count * 8 + 15) & ~@as(usize, 15));
+        const frame_size: u32 = @intCast((@as(usize, @intCast(self.frame_total)) + 15) & ~@as(usize, 15));
         try self.b(0x55); // push rbp
         try self.bs(&.{ 0x48, 0x89, 0xe5 }); // mov rbp, rsp
         if (frame_size != 0) {
             try self.bs(&.{ 0x48, 0x81, 0xec });
             try self.imm32(@intCast(frame_size));
+        }
+        // Spill incoming argument registers before any instruction can call.
+        var param_count: usize = 0;
+        for (self.body.instructions) |instruction| {
+            if (instruction.operation == .parameter) param_count += 1;
+        }
+        const reg_count = param_count + @intFromBool(self.sret_disp != null);
+        for (0..reg_count) |i| {
+            try self.storeSlot(self.param_spill_disp[i], arg_regs[i]);
         }
         for (self.body.blocks) |block| {
             try self.block_pos.put(allocator, @intCast(self.block_pos.count()), self.pos());
@@ -604,17 +1573,42 @@ const FuncGen = struct {
 
 fn makeGen(emitter: *const Emitter, body: ir.Procedure) EmitError!FuncGen {
     const allocator = emitter.allocator;
+    var cursor: i32 = 0;
+    const param_spill_disp = try allocator.alloc(i32, arg_regs.len);
+    errdefer allocator.free(param_spill_disp);
+    for (param_spill_disp) |*disp| {
+        cursor -= 8;
+        disp.* = cursor;
+    }
+    // The sret pointer arrives in arg register 0 and is spilled there;
+    // parameter i lives in spill slot i+1 when sret is present.
+    var sret_disp: ?i32 = null;
+    if (body.result_type) |ty| {
+        if (isByPointer(ty)) {
+            sret_disp = param_spill_disp[0];
+        }
+    }
     const local_disp = try allocator.alloc(i32, body.locals.len);
     errdefer allocator.free(local_disp);
-    for (local_disp, 0..) |*disp, i| disp.* = -@as(i32, @intCast(8 * (i + 1)));
+    for (local_disp, body.locals) |*disp, local| {
+        cursor -= @intCast(try emitter.slotSize(local.ty));
+        disp.* = cursor;
+    }
     const value_disp = try allocator.alloc(i32, body.instructions.len);
     errdefer allocator.free(value_disp);
-    for (value_disp, 0..) |*disp, i| disp.* = -@as(i32, @intCast(8 * (body.locals.len + i + 1)));
+    for (value_disp, body.instructions) |*disp, instruction| {
+        cursor -= @intCast(try emitter.slotSize(instruction.ty));
+        disp.* = cursor;
+    }
     return .{
         .emitter = emitter,
         .body = body,
         .local_disp = local_disp,
         .value_disp = value_disp,
+        .param_spill_disp = param_spill_disp,
+        .sret_disp = sret_disp,
+        .frame_total = -cursor,
+        .rodata = @constCast(&emitter.rodata),
     };
 }
 
@@ -622,18 +1616,19 @@ fn validateModule(module: *const ir.Module) EmitError!void {
     if (module.procedures.len == 0) return error.InvalidIr;
     for (module.procedures) |entry| {
         if (entry.body) |body| {
+            var regs_used: usize = 0;
             if (body.result_type) |ty| {
-                if (!isScalarSubset(ty)) return error.UnsupportedIrOperation;
+                if (!isSupportedType(ty)) return error.UnsupportedIrOperation;
+                if (isByPointer(ty)) regs_used += 1;
             }
             for (body.locals) |local| {
-                if (!isScalarSubset(local.ty)) return error.UnsupportedIrOperation;
+                if (!isSupportedType(local.ty)) return error.UnsupportedIrOperation;
             }
-            var params: usize = 0;
             for (body.instructions) |instruction| {
-                if (!isScalarSubset(instruction.ty)) return error.UnsupportedIrOperation;
-                if (instruction.operation == .parameter) params += 1;
+                if (!isSupportedType(instruction.ty)) return error.UnsupportedIrOperation;
+                if (instruction.operation == .parameter) regs_used += 1;
             }
-            if (params > arg_regs.len) return error.UnsupportedIrOperation;
+            if (regs_used > arg_regs.len) return error.UnsupportedIrOperation;
         } else {
             const program = module.program;
             const declaration = entry.declaration;
@@ -645,11 +1640,11 @@ fn validateModule(module: *const ir.Module) EmitError!void {
             if (parameters.len > arg_regs.len) return error.UnsupportedIrOperation;
             for (parameters) |parameter| {
                 const ty = program.checked.typeOf(parameter) orelse return error.InvalidIr;
-                if (!isScalarSubset(ty)) return error.UnsupportedIrOperation;
+                if (!isSupportedType(ty)) return error.UnsupportedIrOperation;
             }
             if (parts.len == 3) {
                 if (program.checked.typeOf(parts[1])) |ty| {
-                    if (!isScalarSubset(ty)) return error.UnsupportedIrOperation;
+                    if (!isSupportedType(ty)) return error.UnsupportedIrOperation;
                 }
             }
         }
@@ -684,10 +1679,717 @@ fn genWriteStdout(emitter: *const Emitter) EmitError!FuncCode {
     return gen.code;
 }
 
+fn genMemcpy(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_label: u32 = 0;
+    const done_label: u32 = 1;
+    try gen.testReg(.rdx);
+    try gen.jccPatch(0x4, .label, done_label); // je done
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.bs(&.{ 0x8a, 0x06 }); // mov al, [rsi]
+    try gen.bs(&.{ 0x88, 0x07 }); // mov [rdi], al
+    try gen.bs(&.{ 0x48, 0xff, 0xc6 }); // inc rsi
+    try gen.bs(&.{ 0x48, 0xff, 0xc7 }); // inc rdi
+    try gen.bs(&.{ 0x48, 0xff, 0xca }); // dec rdx
+    try gen.jccPatch(0x5, .label, loop_label); // jne loop
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genMemset(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_label: u32 = 0;
+    const done_label: u32 = 1;
+    try gen.testReg(.rdx);
+    try gen.jccPatch(0x4, .label, done_label);
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.bs(&.{ 0x40, 0x88, 0x37 }); // mov [rdi], sil
+    try gen.bs(&.{ 0x48, 0xff, 0xc7 }); // inc rdi
+    try gen.bs(&.{ 0x48, 0xff, 0xca }); // dec rdx
+    try gen.jccPatch(0x5, .label, loop_label);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genArenaInit(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    try gen.b(0x53); // push rbx (helpers preserve callee-saved rbx)
+    const ok_label: u32 = 0;
+    // mmap(0, reserve=rdi, PROT_NONE=0, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)
+    try gen.movRegReg(.rsi, .rdi);
+    try gen.xorZero(.rdi);
+    try gen.xorZero(.rdx);
+    try gen.movRegImm(.r10, 0x22);
+    try gen.movRegImm(.r8, @bitCast(@as(i64, -1)));
+    try gen.xorZero(.r9);
+    try gen.movRegImm(.rax, 9);
+    try gen.bs(&.{ 0x0f, 0x05 }); // syscall
+    try gen.movRegImm(.rcx, @bitCast(@as(i64, -1)));
+    try gen.cmpReg(.rax, .rcx);
+    try gen.jccPatch(0x5, .label, ok_label); // jne ok
+    try gen.leaRodata(.rsi, rodata_oom);
+    try gen.movRegImm(.rdx, 14);
+    try gen.callPatch(.trap_call, 0);
+    try gen.code.labels.put(emitter.allocator, ok_label, gen.pos());
+    // globals via rbx (caller-saved here: helpers may clobber; callers spill)
+    try gen.leaBss(.rbx, 0);
+    try gen.storeBaseDisp(.rbx, 0, .rax); // base
+    try gen.storeBaseDisp(.rbx, 8, .rsi); // reserved
+    try gen.xorZero(.rax);
+    try gen.b(0x5b); // pop rbx
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genArenaAlloc(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    try gen.b(0x53); // push rbx
+    const ok_label: u32 = 0;
+    const oom_label: u32 = 1;
+    // r8=size, r9=align; rbx=&globals, rax=aligned, rcx=end
+    try gen.movRegReg(.r8, .rdi);
+    try gen.movRegReg(.r9, .rsi);
+    try gen.leaBss(.rbx, 0);
+    try gen.loadBaseDisp(.rax, .rbx, 24); // offset
+    try gen.regReg(0x01, .rax, .r9); // add rax, align
+    try gen.addRegImm8(.rax, -1); // aligned = (off + align - 1) & -align
+    try gen.movRegReg(.rdx, .r9);
+    try gen.rex(true, .rax, .rdx);
+    try gen.bs(&.{ 0xf7, 0xda }); // neg rdx
+    try gen.regReg(0x21, .rax, .rdx); // and rax, rdx
+    try gen.movRegReg(.rcx, .rax);
+    try gen.regReg(0x01, .rcx, .r8); // end = aligned + size
+    try gen.loadBaseDisp(.rdx, .rbx, 16); // committed
+    try gen.cmpReg(.rcx, .rdx);
+    try gen.jccPatch(0x6, .label, ok_label); // jbe ok (unsigned)
+    // Commit more pages: new_committed = align_up(end, 1MiB) in rcx; keep
+    // aligned in r10 and end in r9 across the syscall (clobbers rcx/r11).
+    try gen.movRegReg(.r10, .rax);
+    try gen.movRegReg(.r9, .rcx);
+    try gen.movRegImm(.rsi, 1048575);
+    try gen.regReg(0x01, .rcx, .rsi);
+    try gen.movRegImm(.rsi, @bitCast(@as(i64, -1048576)));
+    try gen.regReg(0x21, .rcx, .rsi); // and rcx, -1MiB
+    try gen.loadBaseDisp(.rdx, .rbx, 8); // reserved
+    try gen.cmpReg(.rcx, .rdx);
+    try gen.jccPatch(0x7, .label, oom_label); // ja oom
+    try gen.loadBaseDisp(.rsi, .rbx, 16); // old committed
+    try gen.loadBaseDisp(.rdi, .rbx, 0); // base
+    try gen.regReg(0x01, .rdi, .rsi); // rdi = base + old committed
+    try gen.movRegReg(.rdx, .rcx);
+    try gen.regReg(0x29, .rdx, .rsi); // pages = new - old
+    try gen.movRegReg(.rsi, .rdx);
+    try gen.movRegImm(.rdx, 3); // PROT_READ|PROT_WRITE
+    try gen.movRegImm(.rax, 10); // mprotect
+    try gen.bs(&.{ 0x0f, 0x05 });
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x5, .label, oom_label); // jne oom
+    try gen.loadBaseDisp(.rdx, .rbx, 16);
+    // store new committed: rcx was clobbered by syscall; recompute from end in r9
+    try gen.movRegReg(.rcx, .r9);
+    try gen.movRegImm(.rsi, 1048575);
+    try gen.regReg(0x01, .rcx, .rsi);
+    try gen.movRegImm(.rsi, @bitCast(@as(i64, -1048576)));
+    try gen.regReg(0x21, .rcx, .rsi);
+    try gen.storeBaseDisp(.rbx, 16, .rcx);
+    try gen.movRegReg(.rax, .r10); // aligned
+    try gen.movRegReg(.rcx, .r9); // end
+    try gen.code.labels.put(emitter.allocator, ok_label, gen.pos());
+    try gen.storeBaseDisp(.rbx, 24, .rcx); // offset = end
+    try gen.loadBaseDisp(.rdx, .rbx, 0); // base
+    try gen.regReg(0x01, .rax, .rdx); // result = base + aligned
+    try gen.b(0x5b); // pop rbx
+    try gen.b(0xc3);
+    try gen.code.labels.put(emitter.allocator, oom_label, gen.pos());
+    try gen.leaRodata(.rsi, rodata_oom);
+    try gen.movRegImm(.rdx, 14);
+    try gen.callPatch(.trap_call, 0);
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+/// fill(dst=rdi, src=rsi, count=rdx, elemSize=rcx): repeat-copy src pattern.
+fn genFill(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_label: u32 = 0;
+    const done_label: u32 = 1;
+    // rbx=dst cursor, r8=src, r9=remaining, r10=elem size (all caller-saved
+    // in this backend's convention; callers spill values in slots).
+    try gen.movRegReg(.rbx, .rdi);
+    try gen.movRegReg(.r8, .rsi);
+    try gen.movRegReg(.r9, .rdx);
+    try gen.movRegReg(.r10, .rcx);
+    try gen.testReg(.r9);
+    try gen.jccPatch(0x4, .label, done_label);
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.movRegReg(.rsi, .r8);
+    try gen.movRegReg(.rdx, .r10);
+    try gen.callPatch(.memcpy_call, 0);
+    try gen.regReg(0x01, .rbx, .r10);
+    try gen.bs(&.{ 0x49, 0xff, 0xc9 }); // dec r9
+    try gen.jccPatch(0x5, .label, loop_label);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+/// memcmp(a=rdi, b=rsi, len=rdx) -> rax 0 if equal, else 1.
+fn genMemcmp(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_label: u32 = 0;
+    const equal_label: u32 = 1;
+    const diff_label: u32 = 2;
+    try gen.testReg(.rdx);
+    try gen.jccPatch(0x4, .label, equal_label);
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.bs(&.{ 0x8a, 0x07 }); // mov al, [rdi]
+    try gen.bs(&.{ 0x8a, 0x0e }); // mov cl, [rsi]
+    try gen.bs(&.{ 0x38, 0xc8 }); // cmp al, cl
+    try gen.jccPatch(0x5, .label, diff_label);
+    try gen.bs(&.{ 0x48, 0xff, 0xc7 }); // inc rdi
+    try gen.bs(&.{ 0x48, 0xff, 0xc6 }); // inc rsi
+    try gen.bs(&.{ 0x48, 0xff, 0xca }); // dec rdx
+    try gen.jccPatch(0x5, .label, loop_label);
+    try gen.code.labels.put(emitter.allocator, equal_label, gen.pos());
+    try gen.xorZero(.rax);
+    try gen.b(0xc3);
+    try gen.code.labels.put(emitter.allocator, diff_label, gen.pos());
+    try gen.movRegImm(.rax, 1);
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
 /// Print rdi as unsigned decimal (carry=false) or signed decimal (carry=true
 /// via print_unsigned tail logic with a leading '-' when negative). The
 /// signed variant is a separate function: test sign, optionally write '-',
 /// negate, then fall through into the unsigned digit loop.
+fn genTrim(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_start: u32 = 0;
+    const done_start: u32 = 1;
+    const loop_end: u32 = 2;
+    const done: u32 = 3;
+    const adv_labels = [_]u32{ 4, 5, 6, 7 };
+    _ = adv_labels;
+    try gen.movRegReg(.r8, .rdi);
+    try gen.movRegReg(.r9, .rsi);
+    try gen.xorZero(.r10);
+    try gen.movRegReg(.r11, .rsi);
+    try gen.code.labels.put(emitter.allocator, loop_start, gen.pos());
+    try gen.cmpReg(.r10, .r11);
+    try gen.jccPatch(0x3, .label, done_start); // jae
+    try gen.movRegReg(.rax, .r8);
+    try gen.regReg(0x01, .rax, .r10);
+    try gen.loadTypedBase(.rax, .rax, 0, .{ .integer = .u8 });
+    for ([_]u8{ 32, 9, 10, 13 }) |space| {
+        try gen.movRegImm(.rcx, space);
+        try gen.cmpReg(.rax, .rcx);
+        try gen.jccPatch(0x4, .label, 4); // je advance (shared target patched below)
+    }
+    try gen.jmpPatch(.label, done_start);
+    try gen.code.labels.put(emitter.allocator, 4, gen.pos());
+    try gen.bs(&.{ 0x49, 0xff, 0xc2 }); // inc r10
+    try gen.jmpPatch(.label, loop_start);
+    try gen.code.labels.put(emitter.allocator, done_start, gen.pos());
+    try gen.code.labels.put(emitter.allocator, loop_end, gen.pos());
+    try gen.cmpReg(.r11, .r10);
+    try gen.jccPatch(0x6, .label, done); // jbe
+    try gen.movRegReg(.rax, .r8);
+    try gen.regReg(0x01, .rax, .r11);
+    try gen.bs(&.{ 0x48, 0xff, 0xc8 }); // dec rax (point at last byte)
+    try gen.loadTypedBase(.rax, .rax, 0, .{ .integer = .u8 });
+    for ([_]u8{ 32, 9, 10, 13 }) |space| {
+        try gen.movRegImm(.rcx, space);
+        try gen.cmpReg(.rax, .rcx);
+        try gen.jccPatch(0x4, .label, 5); // je retreat
+    }
+    try gen.jmpPatch(.label, done);
+    try gen.code.labels.put(emitter.allocator, 5, gen.pos());
+    try gen.bs(&.{ 0x49, 0xff, 0xcb }); // dec r11
+    try gen.jmpPatch(.label, loop_end);
+    try gen.code.labels.put(emitter.allocator, done, gen.pos());
+    try gen.movRegReg(.rax, .r8);
+    try gen.regReg(0x01, .rax, .r10);
+    try gen.movRegReg(.rdx, .r11);
+    try gen.regReg(0x29, .rdx, .r10);
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genLowercase(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const loop_label: u32 = 0;
+    const done_label: u32 = 1;
+    const store_label: u32 = 2;
+    try gen.movRegReg(.r8, .rdi);
+    try gen.movRegReg(.r9, .rsi);
+    // arena_alloc clobbers r8/r9: park src/len on the stack across the call.
+    try gen.bs(&.{ 0x49, 0x50 }); // push r8
+    try gen.bs(&.{ 0x49, 0x51 }); // push r9
+    try gen.movRegReg(.rdi, .r9);
+    try gen.movRegImm(.rsi, 1);
+    try gen.callPatch(.arena_alloc_call, 0);
+    try gen.movRegReg(.r10, .rax);
+    try gen.bs(&.{ 0x49, 0x59 }); // pop r9
+    try gen.bs(&.{ 0x49, 0x58 }); // pop r8
+    try gen.xorZero(.rcx);
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.cmpReg(.rcx, .r9);
+    try gen.jccPatch(0x3, .label, done_label); // jae
+    try gen.movRegReg(.rax, .r8);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.loadTypedBase(.rax, .rax, 0, .{ .integer = .u8 });
+    try gen.movRegImm(.rdx, 65);
+    try gen.cmpReg(.rax, .rdx);
+    try gen.jccPatch(0x2, .label, store_label); // jb store
+    try gen.movRegImm(.rdx, 90);
+    try gen.cmpReg(.rax, .rdx);
+    try gen.jccPatch(0x7, .label, store_label); // ja store
+    try gen.addRegImm8(.rax, 32);
+    try gen.code.labels.put(emitter.allocator, store_label, gen.pos());
+    try gen.movRegReg(.rdx, .rax);
+    try gen.movRegReg(.rax, .r10);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.storeTypedBase(.rax, 0, .{ .integer = .u8 }, .rdx);
+    try gen.bs(&.{ 0x48, 0xff, 0xc1 }); // inc rcx
+    try gen.jmpPatch(.label, loop_label);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.movRegReg(.rax, .r10);
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn callLibc(gen: *FuncGen, libc_index: u32) EmitError!void {
+    try gen.b(0xe8);
+    _ = try gen.patch(.ext_call, libc_index);
+}
+
+/// Frame layout shared by read_text/write_text helpers:
+/// push rbp; mov rbp,rsp; push rbx; push r8; push r9; sub rsp,32
+/// [rbp-8]=sret, [rbp-16]=path ptr, [rbp-24]=path len, scratch -32/-40/-48.
+fn genTextFileCommon(gen: *FuncGen) EmitError!void {
+    try gen.b(0x55);
+    try gen.bs(&.{ 0x48, 0x89, 0xe5 });
+    try gen.b(0x53); // push rbx
+    try gen.bs(&.{ 0x49, 0x50 }); // push r8
+    try gen.bs(&.{ 0x49, 0x51 }); // push r9
+    try gen.bs(&.{ 0x48, 0x83, 0xec, 0x20 }); // sub rsp, 32
+}
+fn genTextFileEpilogue(gen: *FuncGen) EmitError!void {
+    try gen.bs(&.{ 0x48, 0x83, 0xc4, 0x20 }); // add rsp, 32
+    try gen.bs(&.{ 0x49, 0x59 }); // pop r9
+    try gen.bs(&.{ 0x49, 0x58 }); // pop r8
+    try gen.b(0x5b); // pop rbx
+    try gen.bs(&.{ 0xc9, 0xc3 });
+}
+/// Shared failure tail: memset sret, then either invalid-path message
+/// (target=label body already jumped here with mode in rcx: 0=invalid, 1=open-with-path).
+/// Mode 1 builds "<path>: OpenFailed" in the arena. Ends by jumping to `done`.
+fn emitFailMessage(gen: *FuncGen, layout: Emitter.WrapperLayout, mode: u8, done_label: u32) EmitError!void {
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    if (mode == 0) {
+        try gen.movRegReg(.rdi, .rbx);
+        try gen.addRegImm8(.rdi, @intCast(layout.payload_offset));
+        try gen.leaRodata(.rsi, rodata_invalid_path);
+        try gen.movRegImm(.rdx, 17);
+        try gen.callPatch(.memcpy_call, 0);
+        try gen.movRegImm(.rcx, 17);
+        try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset + 8), .rcx);
+    } else {
+        // arena_alloc(plen+12, 1) -> [rbp-48]
+        try gen.loadSlot(.rdi, -24);
+        try gen.addRegImm8(.rdi, 12);
+        try gen.movRegImm(.rsi, 1);
+        try gen.callPatch(.arena_alloc_call, 0);
+        try gen.storeSlot(-48, .rax);
+        try gen.movRegReg(.rdi, .rax);
+        try gen.loadSlot(.rsi, -16);
+        try gen.loadSlot(.rdx, -24);
+        try gen.callPatch(.memcpy_call, 0);
+        try gen.loadSlot(.rdi, -48);
+        try gen.loadSlot(.rcx, -24);
+        try gen.regReg(0x01, .rdi, .rcx);
+        try gen.leaRodata(.rsi, rodata_openfail_suffix);
+        try gen.movRegImm(.rdx, 12);
+        try gen.callPatch(.memcpy_call, 0);
+        try gen.loadSlot(.rax, -48);
+        try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+        try gen.loadSlot(.rcx, -24);
+        try gen.addRegImm8(.rcx, 12);
+        try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset + 8), .rcx);
+    }
+    try gen.jmpPatch(.label, done_label);
+}
+
+fn genReadText(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const layout = try emitter.wrapperLayout(.{ .fallible = .string });
+    const fail_invalid: u32 = 0;
+    const fail_open: u32 = 1;
+    const done: u32 = 2;
+    try genTextFileCommon(&gen);
+    try gen.movRegReg(.rbx, .rdi);
+    try gen.loadBaseDisp(.r8, .rsi, 0);
+    try gen.loadBaseDisp(.r9, .rsi, 8);
+    try gen.storeSlot(-16, .r8);
+    try gen.storeSlot(-24, .r9);
+    // memchr(pptr, 0, plen)
+    try gen.loadSlot(.rdi, -16);
+    try gen.xorZero(.rsi);
+    try gen.loadSlot(.rdx, -24);
+    try callLibc(&gen, 6);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x5, .label, fail_invalid);
+    // buf = arena_alloc(plen+1, 1); memcpy(buf, pptr, plen); buf[plen]=0
+    try gen.loadSlot(.rdi, -24);
+    try gen.addRegImm8(.rdi, 1);
+    try gen.movRegImm(.rsi, 1);
+    try gen.callPatch(.arena_alloc_call, 0);
+    try gen.storeSlot(-32, .rax);
+    try gen.movRegReg(.rdi, .rax);
+    try gen.loadSlot(.rsi, -16);
+    try gen.loadSlot(.rdx, -24);
+    try gen.callPatch(.memcpy_call, 0);
+    try gen.loadSlot(.rcx, -24);
+    try gen.loadSlot(.rax, -32);
+    try gen.xorZero(.rdx);
+    // mov byte [rax+rcx], dl via SIB byte addressing (rcx holds plen here).
+    try gen.rex(true, .rax, .rax);
+    try gen.b(0x88);
+    try gen.modrm(0, .rdx, 4); // rm=100 -> SIB follows
+    try gen.b(0x08); // SIB: scale0, index=rcx (plen), base=rax
+    // fopen(buf, "rb")
+    try gen.loadSlot(.rdi, -32);
+    try gen.leaRodata(.rsi, rodata_rb);
+    try callLibc(&gen, 0);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x4, .label, fail_open);
+    try gen.storeSlot(-32, .rax); // file
+    // fseek(file, 0, SEEK_END); size = ftell; fseek back
+    try gen.loadSlot(.rdi, -32);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, 2);
+    try callLibc(&gen, 1);
+    try gen.loadSlot(.rdi, -32);
+    try callLibc(&gen, 2);
+    try gen.storeSlot(-40, .rax); // size
+    try gen.loadSlot(.rdi, -32);
+    try gen.xorZero(.rsi);
+    try gen.xorZero(.rdx);
+    try callLibc(&gen, 1);
+    // data = arena_alloc(size, 1); fread(data, 1, size, file); fclose
+    try gen.loadSlot(.rdi, -40);
+    try gen.movRegImm(.rsi, 1);
+    try gen.callPatch(.arena_alloc_call, 0);
+    try gen.storeSlot(-48, .rax);
+    try gen.movRegReg(.rdi, .rax);
+    try gen.movRegImm(.rsi, 1);
+    try gen.loadSlot(.rdx, -40);
+    try gen.loadSlot(.rcx, -32);
+    try callLibc(&gen, 3);
+    try gen.loadSlot(.rdi, -32);
+    try callLibc(&gen, 5);
+    // success wrapper
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.loadSlot(.rax, -48);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+    try gen.loadSlot(.rax, -40);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset + 8), .rax);
+    try gen.jmpPatch(.label, done);
+    try gen.code.labels.put(emitter.allocator, fail_invalid, gen.pos());
+    try emitFailMessage(&gen, layout, 0, done);
+    try gen.code.labels.put(emitter.allocator, fail_open, gen.pos());
+    try emitFailMessage(&gen, layout, 1, done);
+    try gen.code.labels.put(emitter.allocator, done, gen.pos());
+    try genTextFileEpilogue(&gen);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genWriteText(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const layout = try emitter.wrapperLayout(.{ .fallible = .unit });
+    const fail_invalid: u32 = 0;
+    const fail_open: u32 = 1;
+    const done: u32 = 2;
+    try genTextFileCommon(&gen);
+    try gen.movRegReg(.rbx, .rdi);
+    try gen.loadBaseDisp(.r8, .rsi, 0);
+    try gen.loadBaseDisp(.r9, .rsi, 8);
+    try gen.storeSlot(-16, .r8);
+    try gen.storeSlot(-24, .r9);
+    try gen.loadBaseDisp(.rax, .rdx, 0);
+    try gen.storeSlot(-40, .rax); // text ptr
+    try gen.loadBaseDisp(.rax, .rdx, 8);
+    try gen.storeSlot(-48, .rax); // text len
+    try gen.loadSlot(.rdi, -16);
+    try gen.xorZero(.rsi);
+    try gen.loadSlot(.rdx, -24);
+    try callLibc(&gen, 6);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x5, .label, fail_invalid);
+    try gen.loadSlot(.rdi, -24);
+    try gen.addRegImm8(.rdi, 1);
+    try gen.movRegImm(.rsi, 1);
+    try gen.callPatch(.arena_alloc_call, 0);
+    try gen.storeSlot(-32, .rax);
+    try gen.movRegReg(.rdi, .rax);
+    try gen.loadSlot(.rsi, -16);
+    try gen.loadSlot(.rdx, -24);
+    try gen.callPatch(.memcpy_call, 0);
+    try gen.loadSlot(.rcx, -24);
+    try gen.loadSlot(.rax, -32);
+    try gen.xorZero(.rdx);
+    try gen.rex(true, .rax, .rax);
+    try gen.b(0x88);
+    try gen.modrm(0, .rdx, 4);
+    try gen.b(0x08); // SIB: scale0, index=rcx (plen), base=rax
+    try gen.loadSlot(.rdi, -32);
+    try gen.leaRodata(.rsi, rodata_wb);
+    try callLibc(&gen, 0);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x4, .label, fail_open);
+    try gen.storeSlot(-32, .rax);
+    // fwrite(tptr, 1, tlen, file); fclose
+    try gen.loadSlot(.rdi, -40);
+    try gen.movRegImm(.rsi, 1);
+    try gen.loadSlot(.rdx, -48);
+    try gen.loadSlot(.rcx, -32);
+    try callLibc(&gen, 4);
+    try gen.loadSlot(.rdi, -32);
+    try callLibc(&gen, 5);
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.jmpPatch(.label, done);
+    try gen.code.labels.put(emitter.allocator, fail_invalid, gen.pos());
+    try emitFailMessage(&gen, layout, 0, done);
+    try gen.code.labels.put(emitter.allocator, fail_open, gen.pos());
+    try emitFailMessage(&gen, layout, 1, done);
+    try gen.code.labels.put(emitter.allocator, done, gen.pos());
+    try genTextFileEpilogue(&gen);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genPrintExt(emitter: *const Emitter, fd: u32) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    try gen.loadBaseDisp(.rsi, .rdi, 0);
+    try gen.loadBaseDisp(.rdx, .rdi, 8);
+    try gen.movRegImm(.rax, 1);
+    try gen.movRegImm(.rdi, fd);
+    try gen.bs(&.{ 0x0f, 0x05 });
+    try gen.b(0xc3);
+    return gen.code;
+}
+
+fn scanReflectionNeeds(module: *const ir.Module) [5]bool {
+    var needs: [5]bool = @splat(false);
+    const program = module.program;
+    const names = [_][]const u8{ "find_type", "type_name", "type_size", "field_count", "field_offset" };
+    for (module.procedures) |entry| {
+        if (entry.body != null) continue;
+        const spelling = program.forest.spelling(entry.declaration);
+        for (names, 0..) |name, i| {
+            if (std.mem.eql(u8, spelling, name)) needs[i] = true;
+        }
+    }
+    return needs;
+}
+
+/// rax = [rax_base + idx*8] where rax_base currently holds the table base
+/// in rax and idx is in rcx: `mov rax, [rax+rcx*8]`.
+fn loadIdx8(gen: *FuncGen) EmitError!void {
+    try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc8 });
+}
+
+fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const layout = try emitter.wrapperLayout(.{ .optional = .{ .integer = .u64 } });
+    const loop_label: u32 = 0;
+    const next_label: u32 = 1;
+    const absent_label: u32 = 3;
+    const done_label: u32 = 4;
+    try gen.b(0x55);
+    try gen.bs(&.{ 0x48, 0x89, 0xe5 });
+    try gen.b(0x53); // push rbx (sret)
+    try gen.bs(&.{ 0x48, 0x83, 0xec, 0x08 }); // sub rsp, 8 (alignment)
+    try gen.movRegReg(.rbx, .rdi);
+    try gen.loadBaseDisp(.r12, .rsi, 0); // name ptr (preserved across calls below)
+    try gen.loadBaseDisp(.r13, .rsi, 8); // name len
+    // memset sret zero (absent default)
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    try gen.xorZero(.r14); // i = 0
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.movRegImm(.rcx, refl_named_count);
+    try gen.cmpReg(.r14, .rcx);
+    try gen.jccPatch(0x3, .label, absent_label); // jae absent
+    try gen.leaRodata(.rax, refl_names_off);
+    try gen.movRegReg(.rcx, .r14);
+    try gen.scaleReg(.rcx, 16);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.loadBaseDisp(.rdx, .rax, 8); // entry len
+    try gen.loadBaseDisp(.rcx, .rax, 0); // entry name offset
+    try gen.cmpReg(.rdx, .r13);
+    try gen.jccPatch(0x5, .label, next_label); // jne len mismatch
+    try gen.leaRodata(.rsi, refl_names_data_off);
+    try gen.regReg(0x01, .rsi, .rcx);
+    try gen.movRegReg(.rdi, .r12);
+    try gen.callPatch(.memcmp_call, 0);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x5, .label, next_label); // jne bytes differ
+    // found: tag=1, payload=i
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .r14);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.jmpPatch(.label, done_label);
+    try gen.code.labels.put(emitter.allocator, next_label, gen.pos());
+    try gen.bs(&.{ 0x49, 0xff, 0xc6 }); // inc r14
+    try gen.jmpPatch(.label, loop_label);
+    try gen.code.labels.put(emitter.allocator, absent_label, gen.pos());
+    // "string" special case (host parity): sequential id = total-1.
+    try gen.movRegImm(.rcx, 6);
+    try gen.cmpReg(.r13, .rcx);
+    try gen.jccPatch(0x5, .label, done_label);
+    try gen.movRegReg(.rdi, .r12);
+    try gen.leaRodata(.rsi, refl_string_off);
+    try gen.movRegImm(.rdx, 6);
+    try gen.callPatch(.memcmp_call, 0);
+    try gen.testReg(.rax);
+    try gen.jccPatch(0x5, .label, done_label);
+    try gen.movRegImm(.rax, refl_total_count - 1);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.bs(&.{ 0x48, 0x83, 0xc4, 0x08 });
+    try gen.b(0x5b);
+    try gen.bs(&.{ 0xc9, 0xc3 });
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genReflTypeName(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    // sret=rdi, id=rsi. Header = {names_data + entry.off, entry.len}.
+    try gen.movRegReg(.rcx, .rsi);
+    try gen.scaleReg(.rcx, 16);
+    try gen.leaRodata(.rax, refl_names_off);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.loadBaseDisp(.rdx, .rax, 8); // len
+    try gen.loadBaseDisp(.rcx, .rax, 0); // off
+    try gen.leaRodata(.rax, refl_names_data_off);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.storeBaseDisp(.rdi, 0, .rax);
+    try gen.storeBaseDisp(.rdi, 8, .rdx);
+    try gen.b(0xc3);
+    return gen.code;
+}
+
+fn genReflArrayLoad(emitter: *const Emitter, rodata_off: u32) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    // rax = table[id] with id in rdi -> rcx.
+    try gen.movRegReg(.rcx, .rdi);
+    try gen.leaRodata(.rax, rodata_off);
+    try loadIdx8(&gen);
+    try gen.b(0xc3);
+    return gen.code;
+}
+
+fn genReflFieldOffset(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    // rcx=id; rax=starts[id]; rax+=idx(rsi); rcx=fields; rax=[rcx+rax*8]
+    try gen.movRegReg(.rcx, .rdi);
+    try gen.leaRodata(.rax, refl_starts_off);
+    try loadIdx8(&gen);
+    try gen.regReg(0x01, .rax, .rsi);
+    try gen.leaRodata(.rcx, refl_fields_off);
+    // mov rax, [rcx+rax*8]: 48 8B 04 C1
+    try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc1 });
+    try gen.b(0xc3);
+    return gen.code;
+}
+
 fn genPrint(emitter: *const Emitter, signed: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     const loop_label: u32 = 0;
@@ -766,31 +2468,137 @@ fn genPrint(emitter: *const Emitter, signed: bool) EmitError!FuncCode {
 
 fn genShim(emitter: *const Emitter, entry_result: ?sema.ScalarType) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const result_ty = entry_result orelse .unit;
+    const by_pointer = isByPointer(result_ty);
+    const result_size: usize = if (by_pointer) try emitter.slotSize(result_ty) else 0;
+    // String parameters of the entry procedure (argv marshaling); any other
+    // parameter shape is unsupported in the shim.
+    var param_tys: [6]sema.ScalarType = @splat(.unit);
+    var param_count: usize = 0;
+    if (emitter.module.procedures[0].body) |body| {
+        for (body.instructions) |instruction| {
+            if (instruction.operation != .parameter) continue;
+            if (instruction.ty != .string) return error.UnsupportedIrOperation;
+            param_tys[param_count] = instruction.ty;
+            param_count += 1;
+        }
+    }
+    _ = &param_tys;
+    // Frame: push rbp; mov rbp,rsp; push rbx; push rdi(argc); push rsi(argv);
+    // sub rsp, sub_amount. Slots: [rbp-8]=rbx, -16=argc, -24=argv, sret
+    // buffer at -(24+result_size), string headers above it (16 bytes each).
+    // sub_amount = align16(frame_bytes) + 8 keeps rsp 16-aligned at calls.
+    const frame_bytes: usize = 24 + result_size + 16 * param_count;
+    const sub_amount: u32 = @intCast(((frame_bytes + 15) & ~@as(usize, 15)) + 8);
+    const buf_disp: i32 = -@as(i32, @intCast(24 + result_size));
     try gen.b(0x55);
     try gen.bs(&.{ 0x48, 0x89, 0xe5 });
     try gen.b(0x53); // push rbx
-    try gen.callPatch(.func_call, 0);
-    try gen.movRegReg(.rbx, .rax);
-    const result_ty = entry_result orelse .unit;
-    if (result_ty == .boolean) {
-        const false_label: u32 = 0;
-        const done_label: u32 = 1;
+    try gen.b(0x57); // push rdi (argc)
+    try gen.b(0x56); // push rsi (argv)
+    try gen.bs(&.{ 0x48, 0x81, 0xec });
+    try gen.imm32(@intCast(sub_amount));
+    try gen.movRegImm(.rdi, 268435456); // 256 MiB arena reservation
+    try gen.callPatch(.arena_init_call, 0);
+    // Build string headers from argv slots; missing args become empty.
+    for (0..param_count) |i| {
+        const hdr_disp: i32 = buf_disp - @as(i32, @intCast(16 * (i + 1)));
+        const empty_label: u32 = 100 + @as(u32, @intCast(i * 2));
+        const next_label: u32 = 101 + @as(u32, @intCast(i * 2));
+        try gen.loadSlot(.rax, -24); // argv
+        try gen.loadBaseDisp(.rax, .rax, @as(i32, @intCast(8 * (i + 1))));
         try gen.testReg(.rax);
-        try gen.jccPatch(0x4, .label, false_label); // je: zero is false
-        try gen.leaRodata(.rsi, rodata_true);
-        try gen.movRegImm(.rdx, 5);
-        try gen.callPatch(.write_stdout_call, 0);
-        try gen.jmpPatch(.label, done_label);
-        try gen.code.labels.put(emitter.allocator, false_label, gen.pos());
-        try gen.leaRodata(.rsi, rodata_false);
-        try gen.movRegImm(.rdx, 6);
-        try gen.callPatch(.write_stdout_call, 0);
-        try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
-    } else if (integerInfo(result_ty)) |info| {
+        try gen.jccPatch(0x4, .label, empty_label); // je missing
+        try gen.movRegReg(.rcx, .rax);
         try gen.movRegReg(.rdi, .rax);
-        try gen.callPatch(if (info.signed) .print_signed_call else .print_unsigned_call, 0);
+        try callLibc(&gen, 7); // strlen
+        try gen.storeSlot(hdr_disp, .rcx);
+        try gen.storeSlot(hdr_disp + 8, .rax);
+        try gen.jmpPatch(.label, next_label);
+        try gen.code.labels.put(emitter.allocator, empty_label, gen.pos());
+        try gen.leaRodata(.rcx, rodata_empty);
+        try gen.storeSlot(hdr_disp, .rcx);
+        try gen.xorZero(.rax);
+        try gen.storeSlot(hdr_disp + 8, .rax);
+        try gen.code.labels.put(emitter.allocator, next_label, gen.pos());
+    }
+    if (by_pointer) try gen.leaSlot(.rdi, buf_disp);
+    for (0..param_count) |i| {
+        const hdr_disp: i32 = buf_disp - @as(i32, @intCast(16 * (i + 1)));
+        try gen.leaSlot(arg_regs[@intFromBool(by_pointer) + i], hdr_disp);
+    }
+    try gen.callPatch(.func_call, 0);
+    if (!by_pointer) try gen.movRegReg(.rbx, .rax);
+    // Helper (inline closure as a block): print a scalar payload in rax.
+    const printScalar = struct {
+        fn call(g: *FuncGen, ty: sema.ScalarType) EmitError!void {
+            if (ty == .boolean) {
+                const false_label: u32 = 90;
+                const done_label: u32 = 91;
+                try g.testReg(.rax);
+                try g.jccPatch(0x4, .label, false_label);
+                try g.leaRodata(.rsi, rodata_true);
+                try g.movRegImm(.rdx, 5);
+                try g.callPatch(.write_stdout_call, 0);
+                try g.jmpPatch(.label, done_label);
+                try g.code.labels.put(g.emitter.allocator, false_label, g.pos());
+                try g.leaRodata(.rsi, rodata_false);
+                try g.movRegImm(.rdx, 6);
+                try g.callPatch(.write_stdout_call, 0);
+                try g.code.labels.put(g.emitter.allocator, done_label, g.pos());
+            } else if (integerInfo(ty)) |info| {
+                try g.movRegReg(.rdi, .rax);
+                try g.callPatch(if (info.signed) .print_signed_call else .print_unsigned_call, 0);
+            }
+        }
+    };
+    if (by_pointer) {
+        if (wrapperPayloadType(result_ty) != null or result_ty == .optional or result_ty == .fallible or result_ty == .fallible_optional) {
+            const layout = try emitter.wrapperLayout(result_ty);
+            const payload_ty = wrapperPayloadType(result_ty) orelse return error.UnsupportedIrOperation;
+            const absent_label: u32 = 92;
+            const present_label: u32 = 93;
+            // tag byte at buffer offset 0; failure messages for fallible.
+            try gen.loadTypedDisp(.rax, buf_disp, .{ .integer = .u8 });
+            try gen.testReg(.rax);
+            if (result_ty == .optional) {
+                try gen.jccPatch(0x4, .label, absent_label); // je absent
+            } else {
+                // fallible: tag 0 = failure -> trap with the message payload.
+                try gen.jccPatch(0x5, .label, present_label); // jne success
+                try gen.loadSlot(.rsi, buf_disp + @as(i32, @intCast(layout.payload_offset)));
+                try gen.loadSlot(.rdx, buf_disp + @as(i32, @intCast(layout.payload_offset)) + 8);
+                try gen.callPatch(.trap_call, 0);
+                try gen.code.labels.put(emitter.allocator, present_label, gen.pos());
+            }
+            if (payload_ty == .string) {
+                try gen.loadSlot(.rsi, buf_disp + @as(i32, @intCast(layout.payload_offset)));
+                try gen.loadSlot(.rdx, buf_disp + @as(i32, @intCast(layout.payload_offset)) + 8);
+                try gen.callPatch(.write_stdout_call, 0);
+                try gen.leaRodata(.rsi, rodata_newline);
+                try gen.movRegImm(.rdx, 1);
+                try gen.callPatch(.write_stdout_call, 0);
+            } else {
+                try gen.loadTypedDisp(.rax, buf_disp + @as(i32, @intCast(layout.payload_offset)), payload_ty);
+                try printScalar.call(&gen, payload_ty);
+            }
+            if (result_ty == .optional) try gen.code.labels.put(emitter.allocator, absent_label, gen.pos());
+        } else if (result_ty == .string) {
+            try gen.loadSlot(.rsi, buf_disp);
+            try gen.loadSlot(.rdx, buf_disp + 8);
+            try gen.callPatch(.write_stdout_call, 0);
+            try gen.leaRodata(.rsi, rodata_newline);
+            try gen.movRegImm(.rdx, 1);
+            try gen.callPatch(.write_stdout_call, 0);
+        }
+    } else {
+        try printScalar.call(&gen, result_ty);
     }
     try gen.xorZero(.rax);
+    try gen.bs(&.{ 0x48, 0x81, 0xc4 });
+    try gen.imm32(@intCast(sub_amount));
+    try gen.b(0x5e); // pop rsi
+    try gen.b(0x5f); // pop rdi
     try gen.b(0x5b); // pop rbx
     try gen.bs(&.{ 0xc9, 0xc3 });
     for (gen.code.patches.items) |*patch| {
@@ -818,6 +2626,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
             body_ordinals[i] = null;
         }
     }
+    const ext_needs = scanDefinedExterns(module);
+    var next_helper = body_count + 12;
     var emitter: Emitter = .{
         .allocator = allocator,
         .module = module,
@@ -825,11 +2635,111 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .print_signed_index = body_count + 1,
         .print_unsigned_index = body_count + 2,
         .write_stdout_index = body_count + 3,
+        .memcpy_index = body_count + 4,
+        .memset_index = body_count + 5,
+        .arena_init_index = body_count + 6,
+        .arena_alloc_index = body_count + 7,
+        .fill_index = body_count + 8,
+        .memcmp_index = body_count + 9,
+        .trim_index = body_count + 10,
+        .lowercase_index = body_count + 11,
         .body_ordinals = body_ordinals,
+        .types = module.program.checked.record_types,
     };
+    if (ext_needs[0]) {
+        emitter.read_text_index = next_helper;
+        next_helper += 1;
+    }
+    if (ext_needs[1]) {
+        emitter.write_text_index = next_helper;
+        next_helper += 1;
+    }
+    if (ext_needs[2]) {
+        emitter.print_text_index = next_helper;
+        next_helper += 1;
+    }
+    if (ext_needs[3]) {
+        emitter.print_bytes_index = next_helper;
+        next_helper += 1;
+    }
+    if (ext_needs[4]) {
+        emitter.eprint_text_index = next_helper;
+        next_helper += 1;
+    }
+    if (ext_needs[5]) {
+        emitter.eprint_bytes_index = next_helper;
+        next_helper += 1;
+    }
+    const refl_needs = scanReflectionNeeds(module);
+    if (refl_needs[0]) {
+        emitter.refl_find_type_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs[1]) {
+        emitter.refl_type_name_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs[2]) {
+        emitter.refl_type_size_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs[3]) {
+        emitter.refl_field_count_index = next_helper;
+        next_helper += 1;
+    }
+    if (refl_needs[4]) {
+        emitter.refl_field_offset_index = next_helper;
+        next_helper += 1;
+    }
+    const any_refl = refl_needs[0] or refl_needs[1] or refl_needs[2] or refl_needs[3] or refl_needs[4];
+    if (any_refl) {
+        // Descriptor tables in .rodata (sequential ids; records/primitives
+        // match host TypeId backing values).
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const tables = metadata.emit(scratch.allocator(), .native, module.program.checked.record_types) catch return error.UnsupportedIrOperation;
+        refl_named_count = @backingInt(records.TypeId.record) + tables.record_count + tables.enum_count;
+        refl_total_count = tables.types.len;
+        refl_names_data_off = @intCast(emitter.rodata.items.len);
+        var name_rels: std.ArrayList(u64) = .empty;
+        defer name_rels.deinit(scratch.allocator());
+        for (tables.types) |ty| {
+            const name = ty.name.items(u8, tables.names);
+            const abs_off = try emitter.appendRodata(name);
+            try name_rels.append(scratch.allocator(), abs_off - refl_names_data_off);
+        }
+        var encoded: std.ArrayList(u8) = .empty;
+        defer encoded.deinit(scratch.allocator());
+        const sa = scratch.allocator();
+        for (tables.types, name_rels.items) |ty, rel| {
+            try encoded.appendSlice(sa, std.mem.asBytes(&rel));
+            const len64: u64 = ty.name.count;
+            try encoded.appendSlice(sa, std.mem.asBytes(&len64));
+        }
+        refl_names_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| try encoded.appendSlice(sa, std.mem.asBytes(&ty.size));
+        refl_sizes_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const count64: u64 = ty.members.count;
+            try encoded.appendSlice(sa, std.mem.asBytes(&count64));
+        }
+        refl_counts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const start64: u64 = ty.members.start;
+            try encoded.appendSlice(sa, std.mem.asBytes(&start64));
+        }
+        refl_starts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.fields) |field| try encoded.appendSlice(sa, std.mem.asBytes(&field.offset));
+        refl_fields_off = try emitter.appendRodata(encoded.items);
+        refl_string_off = try emitter.appendRodata("string");
+    }
 
-    // Rodata layout.
-    var rodata: std.ArrayList(u8) = .empty;
+    // Rodata layout (owned by the emitter so codegen can append literals).
+    const rodata = &emitter.rodata;
     defer rodata.deinit(allocator);
     for (Emitter.rodata_msgs, 0..) |msg, i| {
         rodata_offsets[i] = @intCast(rodata.items.len);
@@ -841,6 +2751,20 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     try rodata.appendSlice(allocator, "false\n");
     rodata_minus = @intCast(rodata.items.len);
     try rodata.append(allocator, '-');
+    rodata_oom = @intCast(rodata.items.len);
+    try rodata.appendSlice(allocator, "out of memory\n");
+    rodata_newline = @intCast(rodata.items.len);
+    try rodata.append(allocator, '\n');
+    rodata_rb = @intCast(rodata.items.len);
+    try rodata.appendSlice(allocator, "rb\x00");
+    rodata_wb = @intCast(rodata.items.len);
+    try rodata.appendSlice(allocator, "wb\x00");
+    rodata_invalid_path = @intCast(rodata.items.len);
+    try rodata.appendSlice(allocator, "invalid file path");
+    rodata_openfail_suffix = @intCast(rodata.items.len);
+    try rodata.appendSlice(allocator, ": OpenFailed");
+    rodata_empty = @intCast(rodata.items.len);
+    try rodata.append(allocator, 0);
 
     var funcs: std.ArrayList(FuncCode) = .empty;
     defer {
@@ -863,6 +2787,25 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     try funcs.append(allocator, try genPrint(&emitter, true));
     try funcs.append(allocator, try genPrint(&emitter, false));
     try funcs.append(allocator, try genWriteStdout(&emitter));
+    try funcs.append(allocator, try genMemcpy(&emitter));
+    try funcs.append(allocator, try genMemset(&emitter));
+    try funcs.append(allocator, try genArenaInit(&emitter));
+    try funcs.append(allocator, try genArenaAlloc(&emitter));
+    try funcs.append(allocator, try genFill(&emitter));
+    try funcs.append(allocator, try genMemcmp(&emitter));
+    try funcs.append(allocator, try genTrim(&emitter));
+    try funcs.append(allocator, try genLowercase(&emitter));
+    if (emitter.read_text_index != null) try funcs.append(allocator, try genReadText(&emitter));
+    if (emitter.write_text_index != null) try funcs.append(allocator, try genWriteText(&emitter));
+    if (emitter.print_text_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 1));
+    if (emitter.print_bytes_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 1));
+    if (emitter.eprint_text_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 2));
+    if (emitter.eprint_bytes_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 2));
+    if (emitter.refl_find_type_index != null) try funcs.append(allocator, try genReflFindType(&emitter));
+    if (emitter.refl_type_name_index != null) try funcs.append(allocator, try genReflTypeName(&emitter));
+    if (emitter.refl_type_size_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_sizes_off));
+    if (emitter.refl_field_count_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_counts_off));
+    if (emitter.refl_field_offset_index != null) try funcs.append(allocator, try genReflFieldOffset(&emitter));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -879,34 +2822,60 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     const print_signed_offset = func_offsets[emitter.print_signed_index];
     const print_unsigned_offset = func_offsets[emitter.print_unsigned_index];
     const write_stdout_offset = func_offsets[emitter.write_stdout_index];
+    const memcpy_offset = func_offsets[emitter.memcpy_index];
+    const memset_offset = func_offsets[emitter.memset_index];
+    const arena_alloc_offset = func_offsets[emitter.arena_alloc_index];
     const shim_index = funcs.items.len - 1;
 
     // Extern symbols in module order, named like the LLVM backend's.
+    // Defined-natively externals become global defined symbols instead;
+    // libc names follow for the file helpers' relocations.
     var extern_names: std.ArrayList([]const u8) = .empty;
     defer extern_names.deinit(allocator);
     for (module.procedures) |entry| {
         if (entry.body != null) continue;
+        if (emitter.nativeExtIndex(module.program.forest.spelling(entry.declaration)) != null) continue;
         try extern_names.append(allocator, try std.fmt.allocPrint(allocator, "ko_ext_{s}", .{module.program.forest.spelling(entry.declaration)}));
+    }
+    emitter.libc_base = @intCast(extern_names.items.len);
+    var entry_param_count: usize = 0;
+    if (module.procedures[0].body) |body| {
+        for (body.instructions) |instruction| {
+            if (instruction.operation == .parameter) entry_param_count += 1;
+        }
+    }
+    if (ext_needs[0] or ext_needs[1] or entry_param_count > 0) {
+        for (libc_names) |libc_name| {
+            try extern_names.append(allocator, try allocator.dupe(u8, libc_name));
+        }
     }
     defer for (extern_names.items) |name| allocator.free(name);
 
     var relocs: std.ArrayList(Reloc) = .empty;
     defer relocs.deinit(allocator);
 
-    // Symbol table: 0 null, 1 .text, 2 .rodata, locals (trap/print/write),
-    // then globals (user funcs, main shim), then undefined externs.
-    const local_sym_start: u32 = 3;
-    const first_global: u32 = 3 + 4;
+    // Symbol table: 0 null, 1 .text, 2 .rodata, 3 .bss, locals, then globals
+    // (user funcs, main shim, defined externals), then undefined externs.
+    const first_global: u32 = 4 + 12;
     var syms: std.ArrayList(Sym) = .empty;
     defer syms.deinit(allocator);
     try syms.append(allocator, .{ .name = "", .info = 0, .shndx = 0, .value = 0, .size = 0 });
     try syms.append(allocator, .{ .name = "", .info = 0x03, .shndx = 1, .value = 0, .size = 0 });
     try syms.append(allocator, .{ .name = "", .info = 0x03, .shndx = 3, .value = 0, .size = 0 });
+    try syms.append(allocator, .{ .name = "", .info = 0x03, .shndx = 4, .value = 0, .size = 0 });
     const local_funcs = [_]struct { name: []const u8, idx: usize }{
         .{ .name = "ko_trap", .idx = emitter.trap_index },
         .{ .name = "ko_print_signed", .idx = emitter.print_signed_index },
         .{ .name = "ko_print_unsigned", .idx = emitter.print_unsigned_index },
         .{ .name = "ko_write_stdout", .idx = emitter.write_stdout_index },
+        .{ .name = "ko_memcpy", .idx = emitter.memcpy_index },
+        .{ .name = "ko_memset", .idx = emitter.memset_index },
+        .{ .name = "ko_arena_init", .idx = emitter.arena_init_index },
+        .{ .name = "ko_arena_alloc", .idx = emitter.arena_alloc_index },
+        .{ .name = "ko_fill", .idx = emitter.fill_index },
+        .{ .name = "ko_memcmp", .idx = emitter.memcmp_index },
+        .{ .name = "ko_trim", .idx = emitter.trim_index },
+        .{ .name = "ko_lowercase", .idx = emitter.lowercase_index },
     };
     for (local_funcs) |lf| {
         try syms.append(allocator, .{ .name = lf.name, .info = 0x02, .shndx = 1, .value = func_offsets[lf.idx], .size = @intCast(funcs.items[lf.idx].bytes.items.len) });
@@ -920,6 +2889,23 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         try owned_names.append(allocator, name);
         const ord = body_ordinals[i].?;
         try syms.append(allocator, .{ .name = name, .info = 0x12, .shndx = 1, .value = func_offsets[ord], .size = @intCast(funcs.items[ord].bytes.items.len) });
+    }
+    const defined_exts = [_]struct { name: []const u8, idx: ?usize }{
+        .{ .name = "ko_ext_read_text", .idx = emitter.read_text_index },
+        .{ .name = "ko_ext_write_text", .idx = emitter.write_text_index },
+        .{ .name = "ko_ext_print_text", .idx = emitter.print_text_index },
+        .{ .name = "ko_ext_print_bytes", .idx = emitter.print_bytes_index },
+        .{ .name = "ko_ext_eprint_text", .idx = emitter.eprint_text_index },
+        .{ .name = "ko_ext_eprint_bytes", .idx = emitter.eprint_bytes_index },
+        .{ .name = "ko_ext_find_type", .idx = emitter.refl_find_type_index },
+        .{ .name = "ko_ext_type_name", .idx = emitter.refl_type_name_index },
+        .{ .name = "ko_ext_type_size", .idx = emitter.refl_type_size_index },
+        .{ .name = "ko_ext_field_count", .idx = emitter.refl_field_count_index },
+        .{ .name = "ko_ext_field_offset", .idx = emitter.refl_field_offset_index },
+    };
+    for (defined_exts) |defined| {
+        const idx = defined.idx orelse continue;
+        try syms.append(allocator, .{ .name = defined.name, .info = 0x12, .shndx = 1, .value = func_offsets[idx], .size = @intCast(funcs.items[idx].bytes.items.len) });
     }
     try syms.append(allocator, .{ .name = "main", .info = 0x12, .shndx = 1, .value = func_offsets[shim_index], .size = @intCast(funcs.items[shim_index].bytes.items.len) });
     const extern_sym_base: u32 = @intCast(syms.items.len);
@@ -938,7 +2924,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
                         const entry_idx = patch.target - FuncGen.extern_bias;
                         var ordinal: u32 = 0;
                         for (module.procedures[0..entry_idx]) |entry| {
-                            if (entry.body == null) ordinal += 1;
+                            if (entry.body == null and emitter.nativeExtIndex(module.program.forest.spelling(entry.declaration)) == null) ordinal += 1;
                         }
                         try relocs.append(allocator, .{ .offset = global_pos, .sym = extern_sym_base + ordinal, .addend = -4 });
                     } else {
@@ -962,6 +2948,49 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
                 .write_stdout_call => {
                     const disp: i32 = @intCast(@as(i64, write_stdout_offset) - (@as(i64, global_pos) + 4));
                     std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .memcpy_call => {
+                    const disp: i32 = @intCast(@as(i64, memcpy_offset) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .memset_call => {
+                    const disp: i32 = @intCast(@as(i64, memset_offset) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .arena_alloc_call => {
+                    const disp: i32 = @intCast(@as(i64, arena_alloc_offset) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .arena_init_call => {
+                    const target_pos = func_offsets[emitter.arena_init_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .fill_call => {
+                    const target_pos = func_offsets[emitter.fill_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .memcmp_call => {
+                    const target_pos = func_offsets[emitter.memcmp_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .trim_call => {
+                    const target_pos = func_offsets[emitter.trim_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .lowercase_call => {
+                    const target_pos = func_offsets[emitter.lowercase_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .bss_lea => {
+                    try relocs.append(allocator, .{ .offset = global_pos, .sym = 3, .addend = @as(i64, patch.target) - 4 });
+                },
+                .ext_call => {
+                    try relocs.append(allocator, .{ .offset = global_pos, .sym = extern_sym_base + emitter.libc_base + @as(u32, @intCast(patch.target)), .addend = -4 });
                 },
                 .rodata_lea => {
                     try relocs.append(allocator, .{ .offset = global_pos, .sym = 2, .addend = @as(i64, patch.target) - 4 });
@@ -1000,7 +3029,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         try strtab.appendSlice(allocator, sym.name);
         try strtab.append(allocator, 0);
     }
-    const shstr = "\x00.text\x00.rela.text\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00";
+    const shstr = "\x00.text\x00.rela.text\x00.rodata\x00.bss\x00.symtab\x00.strtab\x00.shstrtab\x00";
     const sh_name = struct {
         fn off(needle: []const u8) u32 {
             return @intCast(std.mem.indexOf(u8, shstr, needle).?);
@@ -1018,7 +3047,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     const strtab_off = symtab_off + symtab_size;
     const shstr_off = strtab_off + @as(u32, @intCast(strtab.items.len));
     const shoff = alignUp(shstr_off + @as(u32, @intCast(shstr.len)), 8);
-    const shnum: u16 = 7;
+    const shnum: u16 = 8;
     const total_size = shoff + @as(u32, shnum) * 64;
 
     var image: std.ArrayList(u8) = .empty;
@@ -1038,7 +3067,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     std.mem.writeInt(u16, img[52..][0..2], ehsize, .little);
     std.mem.writeInt(u16, img[58..][0..2], 64, .little);
     std.mem.writeInt(u16, img[60..][0..2], shnum, .little);
-    std.mem.writeInt(u16, img[62..][0..2], 6, .little); // shstrndx = .shstrtab
+    std.mem.writeInt(u16, img[62..][0..2], 7, .little); // shstrndx = .shstrtab
 
     @memcpy(img[text_off..][0..text.items.len], text.items);
     for (relocs.items, 0..) |reloc, i| {
@@ -1073,13 +3102,13 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     const sections = [_]Section{
         .{ .name_off = 0, .ty = 0, .flags = 0, .offset = 0, .size = 0, .link = 0, .info = 0, .align_ = 0, .entsize = 0 },
         .{ .name_off = sh_name.off(".text"), .ty = 1, .flags = 0x6, .offset = text_off, .size = text_size, .link = 0, .info = 0, .align_ = 16, .entsize = 0 },
-        .{ .name_off = sh_name.off(".rela.text"), .ty = 4, .flags = 0, .offset = rela_off, .size = rela_size, .link = 4, .info = 1, .align_ = 8, .entsize = 24 },
+        .{ .name_off = sh_name.off(".rela.text"), .ty = 4, .flags = 0, .offset = rela_off, .size = rela_size, .link = 5, .info = 1, .align_ = 8, .entsize = 24 },
         .{ .name_off = sh_name.off(".rodata"), .ty = 1, .flags = 0x2, .offset = rodata_off, .size = @intCast(rodata.items.len), .link = 0, .info = 0, .align_ = 8, .entsize = 0 },
-        .{ .name_off = sh_name.off(".symtab"), .ty = 2, .flags = 0, .offset = symtab_off, .size = symtab_size, .link = 5, .info = first_global, .align_ = 8, .entsize = 24 },
+        .{ .name_off = sh_name.off(".bss"), .ty = 8, .flags = 0x3, .offset = symtab_off, .size = 32, .link = 0, .info = 0, .align_ = 8, .entsize = 0 },
+        .{ .name_off = sh_name.off(".symtab"), .ty = 2, .flags = 0, .offset = symtab_off, .size = symtab_size, .link = 6, .info = first_global, .align_ = 8, .entsize = 24 },
         .{ .name_off = sh_name.off(".strtab"), .ty = 3, .flags = 0, .offset = strtab_off, .size = @intCast(strtab.items.len), .link = 0, .info = 0, .align_ = 1, .entsize = 0 },
         .{ .name_off = sh_name.off(".shstrtab"), .ty = 3, .flags = 0, .offset = shstr_off, .size = @intCast(shstr.len), .link = 0, .info = 0, .align_ = 1, .entsize = 0 },
     };
-    _ = local_sym_start;
     for (sections, 0..) |section, i| {
         const at = shoff + i * 64;
         std.mem.writeInt(u32, img[at..][0..4], section.name_off, .little);
@@ -1094,6 +3123,97 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     }
 
     try writer.writeAll(img);
+}
+
+test "the file parser runs on the direct emitter" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/file_parser/app/main.ko", arena_alloc);
+    var failure: ?@import("modules.zig").Diagnostic = null;
+    const deps = try @import("modules.zig").discoverDependencies(io, arena_alloc, entry, &failure);
+    const graph = try @import("modules.zig").loadWithDependencies(io, arena_alloc, entry, deps, &failure);
+    var program = try interpreter.Program.initWithGraph(allocator, graph, null);
+    defer program.deinit();
+    const module = try ir.lowerModule(allocator, &program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const input = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/file_parser/input.txt", arena_alloc);
+    // linkAndRun takes no argv; run the linked binary manually with the input path.
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{ .sub_path = "prog.o", .data = object });
+    const obj_path = try dir.dir.realPathFileAlloc(io, "prog.o", allocator);
+    defer allocator.free(obj_path);
+    const exe_path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(obj_path).?, "prog" });
+    defer allocator.free(exe_path);
+    const compiled = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "cc", obj_path, "-o", exe_path } });
+    defer allocator.free(compiled.stdout);
+    defer allocator.free(compiled.stderr);
+    try std.testing.expect(compiled.term.success());
+    const ran = try std.process.run(allocator, io, .{ .argv = &.{ exe_path, input } });
+    defer allocator.free(ran.stdout);
+    defer allocator.free(ran.stderr);
+    try std.testing.expect(ran.term.success());
+    try std.testing.expectEqualStrings("42\n", ran.stdout);
+}
+
+test "the std_demo and reflection examples run on the direct emitter" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // std_demo: embedded std.strings + std.io through the graph loader.
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/std_demo/main.ko", arena.allocator());
+        var failure: ?@import("modules.zig").Diagnostic = null;
+        const graph = try @import("modules.zig").load(io, arena.allocator(), entry, &failure);
+        var program = try interpreter.Program.initWithGraph(allocator, graph, null);
+        defer program.deinit();
+        const module = try ir.lowerModule(allocator, &program, "main");
+        defer module.deinit(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try emitObject(allocator, &module, &aw.writer);
+        const object = try aw.toOwnedSlice();
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("answer=42\n1007\n", outcome.stdout);
+    }
+    // reflection: lookup externals defined natively over .rodata tables.
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/reflection/main.ko", aa);
+        var failure: ?@import("modules.zig").Diagnostic = null;
+        const graph = try @import("modules.zig").load(io, aa, entry, &failure);
+        const metaprogram = try std.Io.Dir.cwd().readFileAllocOptions(io, "examples/reflection/build.ko", aa, .limited(1 << 20), .of(u8), 0);
+        var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+        var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, metaprogram, .{}, &gen_failure);
+        defer image.deinit();
+        const module = try ir.lowerModule(allocator, &image.program, "main");
+        defer module.deinit(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try emitObject(allocator, &module, &aw.writer);
+        const object = try aw.toOwnedSlice();
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("208\n", outcome.stdout);
+    }
 }
 
 fn alignUp(value: u32, alignment: u32) u32 {
@@ -1172,9 +3292,106 @@ test "x86 emission runs the factorial and fib corpus natively" {
     , null, "610\n");
 }
 
-test "x86 emission rejects non-scalar subsets instead of guessing" {
-    try std.testing.expectError(error.UnsupportedIrOperation, emitSourceObject(std.testing.allocator, "main :: () -> u64 { values: []u64 = fill_slice(2, 0); return values[0]; }"));
+test "x86 comparisons zero-extend setcc results" {
+    // Regression: setcc only writes al; without zeroing, high operand bits
+    // (1007 = 0x3EF) leak into the boolean result.
+    try expectX86(std.testing.allocator, "main :: () -> u64 { if 1007 == 1007 && 1007 != 5 { return 42; } return 0; }", null, "42\n");
+}
+
+test "x86 emission rejects unsupported subsets instead of guessing" {
     try std.testing.expectError(error.UnsupportedIrOperation, emitSourceObject(std.testing.allocator, "main :: () -> f64 { return 1.5; }"));
+}
+
+test "x86 emission runs aggregates, slices, and enums natively" {
+    // Nested record + field address mutation through a pointer.
+    try expectX86(std.testing.allocator,
+        \\Point :: struct { x: u64, y: u64 }
+        \\Wrap :: struct { p: Point, tag: u64 }
+        \\Color :: enum { Red, Pair(first: u64, second: u64) }
+        \\main :: () -> u64 {
+        \\    w: Wrap = Wrap { p: Point { x: 20, y: 22 }, tag: 1 };
+        \\    amount: *u64 = &w.p.x;
+        \\    amount.* += 21;
+        \\    c: Color = .Pair(0, 0);
+        \\    total: u64 = 0;
+        \\    match c {
+        \\        .Red => { total = 0; },
+        \\        .Pair(a, b) => { total = a + b + w.p.x + w.tag; },
+        \\    }
+        \\    return total;
+        \\}
+    , null, "42\n");
+    // Slices, fill_slice, raw_data, slice_from_parts, index writes.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    values: []u64 = fill_slice(3, 20);
+        \\    first: *u64 = &values[0];
+        \\    first.* += 2;
+        \\    data: [*many]u64 = raw_data(values);
+        \\    view: []u64 = slice_from_parts(data, 2);
+        \\    total: u64 = 0;
+        \\    for value in view { total += value; }
+        \\    return total;
+        \\}
+    , null, "42\n");
+    // Strings: literal header, indexing, length, equality.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    s := "hello";
+        \\    if s == "hello" { return u64(s.len) * 10 + u64(s[1]); }
+        \\    return 0;
+        \\}
+    , null, "151\n");
+    // Arrays + subslices share storage.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    rows: [3]u64 = [10, 20, 12];
+        \\    view := rows[0..2];
+        \\    view[1] += 2;
+        \\    return rows[1] + rows[2];
+        \\}
+    , null, "34\n");
+    // Optionals and fallibles through the sret shim contract.
+    try expectX86(std.testing.allocator, "main :: () -> ?u64 { return 42; }", null, "42\n");
+    try expectX86(std.testing.allocator, "main :: () -> ?u64 { return none; }", null, "");
+    try expectX86(std.testing.allocator,
+        \\parse :: (n: u64) -> !u64 {
+        \\    if n == 0 { return fail("boom"); }
+        \\    return n;
+        \\}
+        \\main :: () -> !u64 { value := parse(0) or return 42; return value; }
+    , null, "42\n");
+}
+
+test "x86 emission runs trim, lowercase, and text externals natively" {
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    text := "  AbC\t" |> trim |> lowercase;
+        \\    return u64(text.len) * 1000 + u64(text[0]) * 10 + u64(text[2]);
+        \\}
+    , null, "4069\n");
+    // print_text via the defined-natively extern (stdout captured).
+    try expectX86(std.testing.allocator,
+        \\extern print_text :: (text: string) -> void;
+        \\main :: () -> u64 { print_text("hi\n"); return 7; }
+    , null, "hi\n7\n");
+}
+
+test "x86 emission runs read_text and write_text natively" {
+    const allocator = std.testing.allocator;
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "ko_x86_write_test.txt") catch {};
+    try expectX86(allocator,
+        \\extern read_text :: (path: string) -> !string;
+        \\extern write_text :: (path: string, text: string) -> !void;
+        \\main :: () -> !u64 {
+        \\    try write_text("ko_x86_write_test.txt", "hello");
+        \\    text := try read_text("ko_x86_write_test.txt");
+        \\    return u64(text.len);
+        \\}
+    , null, "5\n");
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "ko_x86_write_test.txt", allocator, .limited(64));
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings("hello", written);
 }
 
 test "x86 emission traps checked overflow and division by zero" {
