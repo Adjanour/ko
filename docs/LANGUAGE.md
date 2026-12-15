@@ -1367,6 +1367,21 @@ the manual arena-based memory model — is designed in `BACKEND_DESIGN.md`.
 For a file graph, use `ko build main.ko build.ko`. The zero-argument build
 procedure emits into the entry module. Source submitted from a checked-type
 handler goes into the module that owns the corresponding declaration.
+
+The same `build` procedure and handlers may instead live in the entry
+module itself (inline metaprogramming, as in `examples/inline_meta`): when
+the entry module declares `build`, `type_decl_checked`, or
+`enum_decl_checked`, every command (`run`, `check`, `test`, `build`,
+native backends) first runs the generation pipeline — the entry module's
+declarations except `main` and test declarations join the build program,
+whose submissions are then checked into the entry module. A separate
+`build.ko` may still add its own declarations; names it declares take
+precedence over extracted ones, and host signature declarations the user
+already wrote are not duplicated. Inline build helpers must not reference
+generated declarations or cross-module record types in annotations (the
+build program is checked without the import graph), and a proc named
+`build` in the entry module is therefore reserved for the pipeline.
+Single-path `ko build main.ko` (no build file) is the inline form.
 Generated files use that module's existing import bindings and cannot
 declare new imports. A generated-code diagnostic points to the fragment and
 to the call that emitted it.

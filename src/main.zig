@@ -49,9 +49,9 @@ pub fn main(init: std.process.Init) !void {
     const values = try arena.alloc(ko.interpreter.Value, arguments.len);
     for (values, arguments) |*value, argument| value.* = .{ .string = argument };
     if (command == .build) {
-        if (paths.len != 2 and paths.len != 3) {
+        if (paths.len == 0 or paths.len > 3) {
             std.debug.print(
-                "Usage: ko build [--emit-ir|--emit-llvm|--native=prog|--native-x86=prog] [--dep name=file.ko] <main.ko> <build.ko>\n" ++
+                "Usage: ko build [--emit-ir|--emit-llvm|--native=prog|--native-x86=prog] [--dep name=file.ko] <main.ko> [<build.ko>]\n" ++
                     "       ko build [--emit-ir|--emit-llvm|--native=prog|--native-x86=prog] <declarations.ko> <build.ko> <main.ko>\n",
                 .{},
             );
@@ -77,20 +77,46 @@ pub fn main(init: std.process.Init) !void {
     const graph = if (path) |file| try loadGraph(init, file, dependencies.items) else null;
     const demo = "main :: () -> u64 { return double(21); } double :: (n: u64) -> u64 { return n + n; }";
     var diagnostic: ?ko.interpreter.Diagnostic = null;
-    var program = (if (graph) |loaded|
-        ko.interpreter.Program.initWithGraph(arena, loaded, &diagnostic)
-    else
-        ko.interpreter.Program.initWithDiagnostic(arena, demo, &diagnostic)) catch |err| {
-        if (diagnostic) |problem| {
-            if (graph) |loaded| printGraphDiagnostic(loaded, problem) else printDiagnostic(demo, problem);
-            return std.process.exit(1);
+    // Inline metaprogramming: when the entry module itself declares
+    // build/type_decl_checked/enum_decl_checked, run the reflection
+    // pipeline (which extracts and dispatches them) instead of plain
+    // checking, so generated declarations exist for run/test/ir/native.
+    var image: ?ko.reflection.Image = null;
+    var program: ko.interpreter.Program = undefined;
+    var prog_ptr: *ko.interpreter.Program = &program;
+    if (graph) |loaded| {
+        if (entryDeclaresInlineBuild(loaded)) {
+            var gen_failure: ?ko.reflection.GeneratedDiagnostic = null;
+            image = ko.reflection.compileGraph(init.gpa, .native, loaded, "", .{}, &gen_failure) catch |err| {
+                if (gen_failure) |problem| {
+                    printInlineFailure(problem, loaded, path.?);
+                    return std.process.exit(1);
+                }
+                return err;
+            };
+            prog_ptr = &image.?.program;
+        } else {
+            program = ko.interpreter.Program.initWithGraph(arena, loaded, &diagnostic) catch |err| {
+                if (diagnostic) |problem| {
+                    printGraphDiagnostic(loaded, problem);
+                    return std.process.exit(1);
+                }
+                return err;
+            };
         }
-        return err;
-    };
-    defer program.deinit();
+    } else {
+        program = ko.interpreter.Program.initWithDiagnostic(arena, demo, &diagnostic) catch |err| {
+            if (diagnostic) |problem| {
+                printDiagnostic(demo, problem);
+                return std.process.exit(1);
+            }
+            return err;
+        };
+    }
+    defer if (image) |*img| img.deinit() else program.deinit();
     if (command == .check) return;
     if (command == .@"test") {
-        const passed = try runTests(init.io, init.gpa, &program, &writer.interface);
+        const passed = try runTests(init.io, init.gpa, prog_ptr, &writer.interface, if (image) |*img| img else null);
         try writer.interface.flush();
         if (!passed) std.process.exit(1);
         return;
@@ -98,17 +124,17 @@ pub fn main(init: std.process.Init) !void {
     if (command == .ir) {
         var found = false;
         var failed = false;
-        for (0..program.forest.fileCount()) |file| {
-            if (program.forest.moduleOfFile(@intCast(file)) != 0) continue;
-            for (program.forest.children(program.forest.root(@intCast(file)))) |declaration| {
-                if (program.forest.tag(declaration) != .named_decl) continue;
-                const name = program.forest.spelling(declaration);
+        for (0..prog_ptr.forest.fileCount()) |file| {
+            if (prog_ptr.forest.moduleOfFile(@intCast(file)) != 0) continue;
+            for (prog_ptr.forest.children(prog_ptr.forest.root(@intCast(file)))) |declaration| {
+                if (prog_ptr.forest.tag(declaration) != .named_decl) continue;
+                const name = prog_ptr.forest.spelling(declaration);
                 if (paths.len == 2 and !std.mem.eql(u8, paths[1], name)) continue;
-                const definition = program.forest.child(declaration);
-                if (program.forest.tag(definition) != .procedure) continue;
+                const definition = prog_ptr.forest.child(declaration);
+                if (prog_ptr.forest.tag(definition) != .procedure) continue;
                 found = true;
                 try writer.interface.print("procedure {s}:\n", .{name});
-                const body = ko.ir.lower(arena, &program, declaration) catch |err| {
+                const body = ko.ir.lower(arena, prog_ptr, declaration) catch |err| {
                     try writer.interface.print("  lower: {s}\n", .{@errorName(err)});
                     failed = true;
                     continue;
@@ -122,11 +148,44 @@ pub fn main(init: std.process.Init) !void {
         if (failed) return std.process.exit(1);
         return;
     }
-    validateEntryArguments(&program, values.len);
+    validateEntryArguments(prog_ptr, values.len);
     const files: ko.runtime.Files = .{ .io = init.io, .allocator = arena, .out = &writer.interface };
-    const result = try program.runInArena("main", values, files.host(), init.arena);
+    const result = if (image) |*img|
+        try img.runInArenaWithHost(values, files.host(), init.arena)
+    else
+        try prog_ptr.runInArena("main", values, files.host(), init.arena);
     try printResult(&writer.interface, result);
     try writer.interface.flush();
+}
+
+/// True when the entry module declares build/handlers itself, opting the
+/// whole compilation into the reflection pipeline (inline comptime).
+fn entryDeclaresInlineBuild(graph: ko.modules.SourceGraph) bool {
+    if (graph.files.len == 0) return false;
+    const ast = &graph.files[0];
+    const root_range = ast.nodes.items(.data)[0].node_range;
+    for (ast.extra_data.items[root_range.start..root_range.end]) |child| {
+        if (ast.nodes.items(.tag)[child] != .named_decl) continue;
+        const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
+        if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "type_decl_checked") or std.mem.eql(u8, name, "enum_decl_checked")) return true;
+    }
+    return false;
+}
+
+fn printInlineFailure(problem: ko.reflection.GeneratedDiagnostic, graph: ko.modules.SourceGraph, entry_path: []const u8) void {
+    if (problem.file) |index| {
+        const file = graph.source_files[index];
+        printFileDiagnostic(file.path, graph.source[file.source.start..file.source.end], problem);
+    } else {
+        if (problem.submission) |index| std.debug.print("Generated fragment {d}\n", .{index + 1});
+        printDiagnosticAt("", problem.diagnostic, problem.source_start);
+        if (problem.generation_site) |span| {
+            const entry = graph.source_files[0];
+            std.debug.print("{s}: ", .{entry_path});
+            printLocation(graph.source[entry.source.start..entry.source.end], span, problem.generation_source_start, "generated here");
+        }
+    }
+    if (problem.limit_exceeded) |limit| std.debug.print("Compilation limit exceeded: {s}\n", .{@tagName(limit)});
 }
 
 fn validateEntryArguments(program: *const ko.interpreter.Program, count: usize) void {
@@ -167,7 +226,7 @@ fn loadGraph(init: std.process.Init, path: []const u8, dependencies: []const ko.
     };
 }
 
-fn runTests(io: std.Io, allocator: std.mem.Allocator, program: *const ko.interpreter.Program, writer: *std.Io.Writer) !bool {
+fn runTests(io: std.Io, allocator: std.mem.Allocator, program: *const ko.interpreter.Program, writer: *std.Io.Writer, image: ?*ko.reflection.Image) !bool {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     var passed: usize = 0;
@@ -182,7 +241,7 @@ fn runTests(io: std.Io, allocator: std.mem.Allocator, program: *const ko.interpr
             else
                 "<source>";
             const files: ko.runtime.Files = .{ .io = io, .allocator = scratch.allocator(), .out = writer };
-            const result = program.runTest(declaration, files.host(), &scratch) catch |err| {
+            const result = (if (image) |img| img.runTest(declaration, files.host(), &scratch) else program.runTest(declaration, files.host(), &scratch)) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 try writer.print("FAIL {s}: {s}: {s}\n", .{ path, name, @errorName(err) });
                 failed += 1;
@@ -290,9 +349,9 @@ fn runBuild(
     output: enum { run, emit_ir, emit_llvm, native, native_x86 },
     native_output: ?[]const u8,
 ) !void {
-    const build_path = paths[1];
-    const metaprogram = try readSource(init, build_path);
-    const graph = if (paths.len == 2) try loadGraph(init, paths[0], dependencies) else null;
+    const build_path = if (paths.len >= 2) paths[1] else paths[0];
+    const metaprogram = if (paths.len >= 2) try readSource(init, build_path) else "";
+    const graph = if (paths.len != 3) try loadGraph(init, paths[0], dependencies) else null;
     const declarations = if (graph == null) try readSource(init, paths[0]) else "";
     const runtime = if (graph == null) try readSource(init, paths[2]) else "";
     var failure: ?ko.reflection.GeneratedDiagnostic = null;

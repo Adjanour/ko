@@ -4138,6 +4138,33 @@ test "the metaprogramming showcase runs interpreted and natively" {
     try std.testing.expectEqualStrings("2334\n", outcome.stdout);
 }
 
+test "inline metaprogramming in the entry module runs interpreted and natively" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/inline_meta/main.ko", aa);
+    var failure: ?@import("modules.zig").Diagnostic = null;
+    const graph = try @import("modules.zig").load(io, aa, entry, &failure);
+    var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+    var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
+    defer image.deinit();
+    try std.testing.expectEqual(interpreter.Value{ .integer = 2334 }, try image.run());
+    const module = try ir.lowerModule(allocator, &image.program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const outcome = try linkAndRun(allocator, object, null);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(outcome.exited_cleanly);
+    try std.testing.expectEqualStrings("2334\n", outcome.stdout);
+}
+
 test "the file parser runs on the direct emitter" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

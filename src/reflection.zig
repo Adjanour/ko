@@ -56,6 +56,11 @@ pub const Image = struct {
         return image.program.runInArena("main", arguments, services.host(), arena);
     }
 
+    pub fn runTest(image: *const Image, declaration: Ast.NodeId, fallback: ?interpreter.Host, arena: *std.heap.ArenaAllocator) interpreter.RunError!Value {
+        const services: Services = .{ .tables = image.tables, .fallback = fallback };
+        return image.program.runTest(declaration, services.host(), arena);
+    }
+
     pub fn pointer(image: *const Image, id: TypeId) ?Pointer {
         const table: TypeTable = .{ .records = image.descriptors, .pointers = image.pointers };
         return table.pointer(@backingInt(id));
@@ -154,6 +159,15 @@ pub fn compileGraph(
     return compileInputs(backing, target, "", metaprogram, "", graph, limits, diagnostic);
 }
 
+/// True when `text` has a top-level declaration of `name` (`name ::` at a
+/// line start), used to dedupe host signatures and inline extractions.
+fn declaresName(text: []const u8, name: []const u8) bool {
+    if (std.mem.startsWith(u8, text, name) and std.mem.startsWith(u8, text[name.len..], " ::")) return true;
+    var needle_buf: [80]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\n{s} ::", .{name}) catch return false;
+    return std.mem.indexOf(u8, text, needle) != null;
+}
+
 fn compileInputs(
     backing: std.mem.Allocator,
     target: TargetLayout,
@@ -204,13 +218,51 @@ fn compileInputs(
         .loop_budget = &loop_budget,
     };
     var services: Services = .{ .tables = try metadata.emit(allocator, target, types), .generation = &generation };
-    const build_source = try std.fmt.allocPrintSentinel(
-        allocator,
-        "{s}\nemit_field :: (id: u64, index: u64) {{}}\nemit_source :: (source: string) {{}}\n{s}",
-        .{ host_signatures, metaprogram },
-        0,
-    );
-    const metaprogram_start = build_source.len - metaprogram.len;
+    // Inline metaprogramming: declarations from the entry module itself
+    // (its build/handlers/helpers, minus `main`) join the build program, so
+    // `build`/`type_decl_checked`/`enum_decl_checked` can live in main.ko.
+    // Names the metaprogram source already declares win over extracted ones.
+    var extracted: std.ArrayList(u8) = .empty;
+    defer extracted.deinit(allocator);
+    if (graph) |input| {
+        if (input.files.len != 0) {
+            const ast = &input.files[0];
+            const root_range = ast.nodes.items(.data)[0].node_range;
+            for (ast.extra_data.items[root_range.start..root_range.end]) |child| {
+                if (ast.nodes.items(.tag)[child] != .named_decl) continue;
+                if (ast.nodes.items(.is_test)[child]) continue;
+                const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
+                if (std.mem.eql(u8, name, "main")) continue;
+                if (declaresName(metaprogram, name)) continue;
+                const span = ast.spans.items[child];
+                try extracted.appendSlice(allocator, ast.source[span.start..span.end]);
+                try extracted.append(allocator, '\n');
+            }
+        }
+    }
+    const user_meta_len = extracted.items.len + metaprogram.len;
+    const declares_emit_field = declaresName(extracted.items, "emit_field") or declaresName(metaprogram, "emit_field");
+    const declares_emit_source = declaresName(extracted.items, "emit_source") or declaresName(metaprogram, "emit_source");
+    _ = user_meta_len;
+    var build_writer: std.Io.Writer.Allocating = .init(allocator);
+    defer build_writer.deinit();
+    // Host signatures, minus any the user already declared themselves.
+    var sig_lines = std.mem.splitScalar(u8, host_signatures, '\n');
+    while (sig_lines.next()) |line| {
+        if (line.len == 0) continue;
+        const name_end = std.mem.indexOf(u8, line, " ::") orelse continue;
+        const sig_name = line[0..name_end];
+        if (declaresName(extracted.items, sig_name) or declaresName(metaprogram, sig_name)) continue;
+        try build_writer.writer.writeAll(line);
+        try build_writer.writer.writeAll("\n");
+    }
+    const metaprogram_start = build_writer.written().len;
+    try build_writer.writer.writeAll(extracted.items);
+    try build_writer.writer.writeAll(metaprogram);
+    try build_writer.writer.writeAll("\n");
+    if (!declares_emit_field) try build_writer.writer.writeAll("emit_field :: (id: u64, index: u64) {}\n");
+    if (!declares_emit_source) try build_writer.writer.writeAll("emit_source :: (source: string) {}\n");
+    const build_source = try build_writer.toOwnedSliceSentinel(0);
     const metaprogram_start_span: Ast.Span = .{
         .start = std.math.cast(u32, metaprogram_start) orelse return error.SourceTooLarge,
         .end = std.math.cast(u32, metaprogram_start) orelse return error.SourceTooLarge,
@@ -339,7 +391,7 @@ fn compileInputs(
     if (current_graph) |input| {
         var module_failure: ?modules.Diagnostic = null;
         const final_graph = try input.extend(allocator, &.{
-            .{ .path = "<reflection>", .source = host_signatures, .module = 0 },
+            .{ .path = "<reflection>", .source = try std.fmt.allocPrintSentinel(allocator, "{s}\nemit_field :: (id: u64, index: u64) {{}}\nemit_source :: (source: string) {{}}\n", .{host_signatures}, 0), .module = 0 },
             .{ .path = "<generated-field-bytes>", .source = try generated.toOwnedSliceSentinel(allocator, 0), .module = 0 },
         }, &module_failure);
         const runtime_queries: Services = .{ .tables = services.tables };
@@ -349,7 +401,7 @@ fn compileInputs(
             final_graph,
             target,
             &failure,
-            &reflection_externals,
+            &(reflection_externals ++ [_][]const u8{ "emit_field", "emit_source" }),
             runtime_queries.host(),
             &loop_budget,
             .full,
@@ -369,7 +421,7 @@ fn compileInputs(
     }
 
     var source: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ record_source, host_signatures, generated.items }) |part| {
+    for ([_][]const u8{ record_source, host_signatures, "emit_field :: (id: u64, index: u64) {}\nemit_source :: (source: string) {}\n", generated.items }) |part| {
         try source.appendSlice(allocator, part);
         try source.append(allocator, '\n');
     }
@@ -384,7 +436,7 @@ fn compileInputs(
         try source.toOwnedSliceSentinel(allocator, 0),
         target,
         &failure,
-        &reflection_externals,
+        &(reflection_externals ++ [_][]const u8{ "emit_field", "emit_source" }),
         runtime_queries.host(),
         &loop_budget,
     ) catch |err| {
