@@ -5532,7 +5532,7 @@ test "type constructors build computed records with composite fields" {
     try expectX86(std.testing.allocator,
         \\SliceOf :: (T: type) -> type { return slice_type(T); }
         \\Wrap :: (T: type) -> type {
-        \\    return record_type_of("items", SliceOf(T), "fixed", array_type(T, 3), "next", pointer_type(T), "opt", optional_type(T), "many", many_pointer_type(T));
+        \\    return struct { items: SliceOf(T), fixed: [3]T, next: *T, opt: ?T, many: [*many]T };
         \\}
         \\Bag :: Wrap(u64);
         \\main :: () -> u64 {

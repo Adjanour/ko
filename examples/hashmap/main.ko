@@ -17,9 +17,9 @@
 
 HashMapOf :: (K: type, V: type) -> type {
     return struct {
-        keys: slice_type(K),
-        vals: slice_type(V),
-        used: slice_type(bool),
+        keys: []K,
+        vals: []V,
+        used: []bool,
         count: u64,
         cap: u64,
     };
