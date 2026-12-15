@@ -1397,7 +1397,20 @@ const FuncGen = struct {
                     .shift_right => if (info.signed) @as(u8, 0xf8) else 0xe8, // sar /7, shr /5
                     else => unreachable,
                 };
-                try self.bs(&.{ 0x48, 0xd3, opcode });
+                if (instruction.operation == .shift_left) {
+                    // Back-shift check: bits lost off the top cannot be
+                    // recovered by shifting the result back, unlike the
+                    // in-range cases checkRange64 catches below.
+                    try self.movRegReg(.r9, .rax); // original
+                    try self.bs(&.{ 0x48, 0xd3, opcode });
+                    try self.movRegReg(.r10, .rax); // shifted result
+                    try self.bs(&.{ 0x48, 0xd3, if (info.signed) @as(u8, 0xf8) else 0xe8 }); // back-shift rax by cl
+                    try self.cmpReg(.rax, .r9);
+                    try self.trapCond(0x5, .overflow); // jne lost bits
+                    try self.movRegReg(.rax, .r10);
+                } else {
+                    try self.bs(&.{ 0x48, 0xd3, opcode });
+                }
                 try self.checkRange64(info);
                 try self.extendReg(.rax, instruction.ty);
                 try self.storeRax(id);
@@ -5441,6 +5454,9 @@ test "differential arithmetic agrees across interpreter and direct backend" {
         .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a / 0); }", .stderr = "division by zero" },
         .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a % 0); }", .stderr = "division by zero" },
         .{ .source = "main :: () -> u64 { a: u64 = 1; b: u64 = 64; return a << b; }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i64 = 4611686018427387904; return u64(a << 1); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: u64 = 18446744073709551615; return a << 1; }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: u64 = 9223372036854775808; return a << 1; }", .stderr = "overflow" },
         .{ .source = "main :: () -> u64 { a: i8 = 1; b: i8 = 8; return u64(a << b); }", .stderr = "overflow" },
         .{ .source = "main :: () -> u64 { a: i64 = 8; b: i64 = -1; return u64(a >> b); }", .stderr = "overflow" },
         .{ .source = "main :: () -> u64 { a: i8 = 100; b: i8 = 2; return u64(a << b); }", .stderr = "overflow" },

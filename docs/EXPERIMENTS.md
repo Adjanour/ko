@@ -126,21 +126,26 @@ metaprogramming is not an escape hatch from the safety guarantees.
   exists as a computed type; procedures still come from explicit
   instantiation (Model B, DESIGN_DECISIONS D1) since computed records get
   no checked-type event.
-- **F13 (missing primitive, resolved for bitwise; wrapping still open).**
-  Kō had no bitwise operators and no wrapping arithmetic. Bitwise
-  operators (`& | ^ ~ << >>` + compounds) were added end-to-end (tokenizer,
-  parser precedence incl. capture-lookahead disambiguation, checker,
-  AST/IR interpreters, both native backends) with checked semantics:
-  integer-only operands, shift counts < bit width, results must fit the
-  LHS type, `>>` arithmetic-for-signed/logical-for-unsigned. A systematic
-  differential test (interpreter vs direct x86 over all int types × ops ×
-  signs + trap agreement) covers them and caught one real divergence
-  during development (x86 int→int casts wrapping negative→unsigned;
-  fixed). Still missing: wrapping arithmetic operators — hashing uses
-  prime-modulus reduction to stay in checked range.
+- **F13 (missing primitive, resolved).** Kō initially had no bitwise
+  operators and no wrapping arithmetic. Both were added end-to-end
+  (tokenizer, parser precedence incl. capture-lookahead disambiguation,
+  checker, AST/IR interpreters, both native backends): bitwise ops are
+  checked (integer-only, shift counts < bit width, results must fit,
+  `>>` arithmetic-for-signed/logical-for-unsigned, left-shift bit loss
+  traps via back-shift verification on both native backends); wrapping
+  `+% -% *%` (+ compounds) wrap modulo 2^width with no trap. The hashmap
+  now hashes with true FNV-1a/splitmix64 in wrapping arithmetic. A
+  systematic differential test (interpreter vs direct x86 vs LLVM over
+  all int types × ops × signs + trap agreement) covers them and caught
+  real divergences during development (x86 int→int cast wrapping,
+  x86 wrapping-mul direction, LLVM shift-count narrowing).
 - **F10 (compiler bugs, fixed).** Match-tail IR lowering (previous
   experiment) and x86 signed add/sub range checks (this one). Both found
   by generated code exercising paths handwritten examples hadn't.
+- **F14 (diagnostic ownership, fixed).** `compile_error` messages are
+  owned by the diagnostic (backing-allocator copy freed by
+  `GeneratedDiagnostic.deinit` after printing) — no process-lifetime
+  leak on repeated failures in a persistent compiler service.
 - **F11 (stdlib gap, fixed).** `std.strings` gained `append_f64`
   (shortest-roundtrip precision search; DESIGN_DECISIONS D7);
   serializers now support float fields. Known limits there.
@@ -152,6 +157,33 @@ metaprogramming is not an escape hatch from the safety guarantees.
   was a compiler-engineering problem, fixed via chunk remapping (D5).
   Quotation/AST construction remains postponed until further experiments
   show the awkwardness is the bottleneck.
+
+## Phase 1 consolidation (2026-12-15)
+
+Correctness pass over the checklist from the consolidated review:
+
+- **Left-shift overflow (both native backends):** `shl` silently
+  truncated; both now verify via back-shift comparison (x86 and LLVM),
+  matching interpreter traps. Regression cases in both differential
+  tests (i64 2^62<<1, u64 max<<1, count>=width, negative counts).
+- **Cross-engine arithmetic conformance:** differential test now covers
+  interpreter vs direct x86 over all int types × ops × signs
+  (incl. bitwise, shifts, wrapping) plus trap agreement, and a curated
+  LLVM leg. Found and fixed during development: x86 negative→unsigned
+  cast wrapping, x86 wrapping-mul `imul` direction, LLVM shift-count
+  narrowing conversion.
+- **Float formatting:** scientific fallback for tiny magnitudes
+  (incl. subnormals, best-effort 17 significant digits), negative zero
+  renders `0`, round-trip guest tests.
+- **JSON non-finite:** serializers emit `null` for NaN/±Inf
+  (`jsonrt.append_json_f64`), guest-tested.
+- **Hash map keys:** signed and narrow integer keys supported
+  (`hash_i64` magnitude hashing, widening casts); a third instantiation
+  (`i64 -> u64`, incl. i64::MIN) is guest-tested.
+- **Diagnostic ownership:** see F14.
+
+Remaining known limitations are recorded in the friction log; this
+state is tagged as the experimental reference checkpoint.
 
 ## Metrics (this machine, direct-backend builds incl. `zig cc` link)
 

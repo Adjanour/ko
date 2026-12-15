@@ -1267,6 +1267,15 @@ const Emitter = struct {
                                 else => if (isSigned(kind)) "ashr" else "lshr",
                             };
                             try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, count_val });
+                            if (op == .shift_left) {
+                                // Back-shift check: bits lost off the top
+                                // cannot be recovered by shifting back.
+                                const back = try self.freshTemp();
+                                const lost = try self.freshTemp();
+                                try self.write("  {s} = {s} {s} {s}, {s}\n", .{ back, if (isSigned(kind)) "ashr" else "lshr", int_name, temp, count_val });
+                                try self.write("  {s} = icmp ne {s} {s}, {s}\n", .{ lost, int_name, back, av });
+                                try self.trap(.overflow, lost);
+                            }
                             try self.storeScalar(result, temp);
                         },
                         .add, .sub, .mul => {
@@ -2389,6 +2398,17 @@ test "LLVM arithmetic agrees with checked semantics on bitwise, shifts, and wrap
     }
     {
         const ll_text = try emitSource(allocator, "main :: () -> u64 { a: u64 = 1; b: u64 = 64; return a << b; }");
+        defer allocator.free(ll_text);
+        const outcome = try compileAndRun(allocator, ll_text, null, &.{});
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("overflow", outcome.stderr);
+    }
+    {
+        // Bits shifted off the top are lost silently by plain `shl`:
+        // 2^62 << 1 must trap via the back-shift check.
+        const ll_text = try emitSource(allocator, "main :: () -> u64 { a: i64 = 4611686018427387904; return u64(a << 1); }");
         defer allocator.free(ll_text);
         const outcome = try compileAndRun(allocator, ll_text, null, &.{});
         defer allocator.free(outcome.stdout);

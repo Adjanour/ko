@@ -52,6 +52,17 @@ append_json_u64 :: (b: *strings.Builder, value: u64) -> void {
     }
 }
 
+// JSON has no NaN/Infinity literals: non-finite floats serialize as null
+// (the JSON.stringify convention) instead of strings.append_f64's
+// interpolations, which are not valid JSON.
+append_json_f64 :: (b: *strings.Builder, value: f64) -> void {
+    if value != value || (value != 0.0 && value * 2.0 == value) {
+        strings.write_string(b, "null");
+        return;
+    }
+    strings.append_f64(b, value);
+}
+
 append_json_i64 :: (b: *strings.Builder, value: i64) -> void {
     if value < 0 {
         strings.write_byte(b, '-');

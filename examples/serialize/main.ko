@@ -58,6 +58,50 @@ test serializes_nested_record :: () -> bool {
     return strings.to_string(b) == "{\"city\":\"Accra\",\"country\":\"Ghana\"}";
 }
 
+test nonfinite_floats_serialize_as_null :: () -> bool {
+    inf: f64 = 1.0;
+    i: u64 = 0;
+    while i < 400 {
+        inf *= 10.0;
+        i += 1;
+    }
+    if inf * 2.0 != inf {
+        return false; // sanity: overflow reached infinity
+    }
+    nan := inf - inf;
+    tags: []string = fill_slice(0, "");
+    b := strings.init();
+    model.Person_to_json(model.Person {
+        name: "N",
+        age: 1,
+        address: geo.Address { city: "A", country: "B" },
+        email: none,
+        tags: tags,
+        scores: [0, 0, 0],
+        favorite: .Red,
+        active: false,
+        debt: 0,
+        gpa: nan,
+    }, &b);
+    if !strings.contains_text(strings.to_string(b), "\"gpa\":null") {
+        return false;
+    }
+    c := strings.init();
+    model.Person_to_json(model.Person {
+        name: "N",
+        age: 1,
+        address: geo.Address { city: "A", country: "B" },
+        email: none,
+        tags: tags,
+        scores: [0, 0, 0],
+        favorite: .Red,
+        active: false,
+        debt: 0,
+        gpa: inf,
+    }, &c);
+    return strings.contains_text(strings.to_string(c), "\"gpa\":null");
+}
+
 test serializes_enums_and_optionals :: () -> bool {
     b := strings.init();
     model.Color_to_json(.Pair(5, 7), &b);
@@ -153,7 +197,7 @@ h_deep_expr :: (expr: Builder, suffix: string) -> Builder {
 // `if true { ... }` block because bare blocks are not statements in Kō.
 h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64, cur_module: u64) -> void {
     if is_float_type(ty) {
-        h_write_string(b, "strings.append_f64(b, f64(");
+        h_write_string(b, "jsonrt.append_json_f64(b, f64(");
         h_write_expr(b, expr);
         h_write_string(b, "));");
         return;

@@ -1028,19 +1028,19 @@ Ordinary integer arithmetic must never silently wrap.
 
 In checked/debug execution, overflow traps.
 
-Wrapping arithmetic, if exposed in v0, must use explicit operators or explicit builtin operations.
+Wrapping arithmetic is available only through explicit operators
+(`+%`, `-%`, `*%`, and compound assignments `+%=` etc.), which compute
+modulo 2^width of the LHS type and never trap. They are integer-only.
 
-Silent C-style overflow is not part of the language contract.
-
-The exact spelling of explicit wrapping arithmetic may remain outside the initial frontend milestone until the first arithmetic semantic pass requires it.
+Silent C-style overflow is not part of the language contract: plain
+`+`, `-`, `*` always trap on overflow.
 
 Bitwise operators (`& | ^ ~ << >>`, plus compound assignments
 `&= |= ^= <<= >>=`) are integer-only and checked like other arithmetic:
 shift counts must be non-negative and below the LHS bit width, shift
 results must fit the LHS type, and `>>` is arithmetic for signed types
-and logical for unsigned types. There are no wrapping arithmetic
-operators yet; hashing stays in range by reducing modulo a prime (see
-`examples/hashmap/main.ko`).
+and logical for unsigned types. Left shifts that would lose bits off
+the top trap on every engine (verified by back-shift comparison).
 
 ---
 

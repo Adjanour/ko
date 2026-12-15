@@ -28,6 +28,8 @@ HashMapOf :: (K: type, V: type) -> type {
 StringU64Map :: HashMapOf(string, u64);
 U64StringMap :: HashMapOf(u64, string);
 
+I64U64Map :: HashMapOf(i64, u64);
+
 main :: () -> u64 {
     // string -> u64 map: insert, replace, look up.
     cities := string_u64_map_init();
@@ -95,7 +97,35 @@ test insert_get_replace_and_grow :: () -> bool {
         i += 1;
     }
     if string_u64_map_get(m, key_text(39)) |v| {
-        return v == 78 && m.count == 42;
+        if v != 78 || m.count != 42 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // Signed keys: negatives (incl. i64 min) hash and look up correctly.
+    s := i64_u64_map_init();
+    i64_u64_map_insert(&s, -1, 10);
+    i64_u64_map_insert(&s, -42, 20);
+    i64_u64_map_insert(&s, -9223372036854775807 - 1, 30);
+    i64_u64_map_insert(&s, 7, 40);
+    if i64_u64_map_get(s, -42) |v| {
+        if v != 20 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if i64_u64_map_get(s, -9223372036854775807 - 1) |v| {
+        if v != 30 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if i64_u64_map_get(s, 7) |v| {
+        return v == 40;
     }
     return false;
 }
@@ -116,6 +146,15 @@ hash_u64 :: (x: u64) -> u64 {
     z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
     return z ^ (z >> 31);
+}
+
+// Signed keys hash by magnitude+1 for negatives (checked casts would trap
+// on a direct i64 -> u64 conversion of negative values).
+hash_i64 :: (x: i64) -> u64 {
+    if x < 0 {
+        return hash_u64(u64(-(x + 1)) + 1);
+    }
+    return hash_u64(u64(x));
 }
 
 // Decimal text of a small integer, used for generated test keys.
@@ -176,6 +215,7 @@ builder_finish :: (b: Builder) -> string {
 comptime {
     generate_map("string", "u64", "StringU64Map", "string_u64_map");
     generate_map("u64", "string", "U64StringMap", "u64_string_map");
+    generate_map("i64", "u64", "I64U64Map", "i64_u64_map");
 }
 
 empty_literal :: (ty: string) -> string {
@@ -191,10 +231,12 @@ empty_literal :: (ty: string) -> string {
 // Emit init/find/get/grow/insert for one concrete (key_ty, val_ty) pair.
 // type_name is the computed HashMapOf alias; prefix names the procedures.
 generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: string) -> void {
-    hash_fn := "hash_u64";
+    hash_call := "hash_u64(u64(key))";
     if key_ty == "string" {
-        hash_fn = "hash_string";
-    } else if key_ty != "u64" && key_ty != "i64" && key_ty != "u32" && key_ty != "i32" && key_ty != "u16" && key_ty != "i16" && key_ty != "u8" && key_ty != "i8" {
+        hash_call = "hash_string(key)";
+    } else if key_ty == "i64" || key_ty == "i32" || key_ty == "i16" || key_ty == "i8" {
+        hash_call = "hash_i64(i64(key))";
+    } else if key_ty != "u64" && key_ty != "u32" && key_ty != "u16" && key_ty != "u8" {
         m := builder_init();
         builder_write(&m, "generate_map: unsupported key type ");
         builder_write(&m, key_ty);
@@ -225,8 +267,8 @@ generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: stri
     builder_write(&b, ", key: ");
     builder_write(&b, key_ty);
     builder_write(&b, ") -> u64 { idx := ");
-    builder_write(&b, hash_fn);
-    builder_write(&b, "(key) & (m.cap - 1); while m.used[idx] { if m.keys[idx] == key { return idx; } idx = (idx + 1) & (m.cap - 1); } return idx; }\n");
+    builder_write(&b, hash_call);
+    builder_write(&b, " & (m.cap - 1); while m.used[idx] { if m.keys[idx] == key { return idx; } idx = (idx + 1) & (m.cap - 1); } return idx; }\n");
 
     // get.
     builder_write(&b, prefix);
