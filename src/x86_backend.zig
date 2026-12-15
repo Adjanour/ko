@@ -76,6 +76,8 @@ const PatchKind = enum {
     memcmp_call,
     trim_call,
     lowercase_call,
+    print_f64_call,
+    print_u64_raw_call,
 };
 
 const Patch = struct {
@@ -130,19 +132,17 @@ fn isScalarSubset(ty: sema.ScalarType) bool {
     return ty == .unit or ty == .boolean or integerInfo(ty) != null;
 }
 
-/// Phase-4 supported types: everything except floats and meta types.
+/// Supported types: everything except meta types. Floats travel in xmm
+/// registers per SysV; f32 values occupy the low 4 bytes of their slot.
 fn isSupportedType(ty: sema.ScalarType) bool {
-    return switch (ty) {
-        .float, .meta_type => false,
-        else => true,
-    };
+    return ty != .meta_type;
 }
 
-/// ABI phase 1: scalars (bool/int/pointer/unit) by value in registers;
+/// ABI phase 1: scalars (bool/int/float/pointer/unit) by value in registers;
 /// everything else by pointer to a caller-owned copy, result via sret.
 fn isByPointer(ty: sema.ScalarType) bool {
     return switch (ty) {
-        .unit, .boolean, .integer, .pointer, .many_pointer => false,
+        .unit, .boolean, .integer, .float, .pointer, .many_pointer => false,
         else => true,
     };
 }
@@ -179,6 +179,8 @@ const Emitter = struct {
     memcmp_index: usize,
     trim_index: usize,
     lowercase_index: usize,
+    print_f64_index: usize,
+    print_raw_index: usize,
     libc_base: u32 = 0,
     rodata: std.ArrayList(u8) = .empty,
     read_text_index: ?usize = null,
@@ -542,6 +544,50 @@ const FuncGen = struct {
         try self.b(0x8d);
         try self.modrm(0, reg, 5);
         _ = try self.patch(.bss_lea, bss_offset);
+    }
+    // -- SSE helpers (xmm register numbers 0-15 as u4) ---------------------
+    fn rexRaw(self: *FuncGen, w: bool, r: u4, breg: u4) EmitError!void {
+        var byte: u8 = 0x40;
+        if (w) byte |= 0x08;
+        if (r >= 8) byte |= 0x04;
+        if (breg >= 8) byte |= 0x01;
+        try self.b(byte);
+    }
+    fn ssePrefix(self: *FuncGen, ty: sema.ScalarType) EmitError!void {
+        try self.b(if (ty == .float and ty.float == .f32) 0xf3 else 0xf2);
+    }
+    fn loadXmmSlot(self: *FuncGen, xmm: u4, disp: i32, ty: sema.ScalarType) EmitError!void {
+        try self.ssePrefix(ty);
+        try self.rexRaw(false, xmm, 5);
+        try self.bs(&.{ 0x0f, 0x10 });
+        try self.memModrm(@fromBackingInt(@intCast(xmm)), disp);
+    }
+    fn storeXmmSlot(self: *FuncGen, disp: i32, xmm: u4, ty: sema.ScalarType) EmitError!void {
+        try self.ssePrefix(ty);
+        try self.rexRaw(false, xmm, 5);
+        try self.bs(&.{ 0x0f, 0x11 });
+        try self.memModrm(@fromBackingInt(@intCast(xmm)), disp);
+    }
+    fn xmmArith(self: *FuncGen, opcode: u8, dst: u4, src: u4, ty: sema.ScalarType) EmitError!void {
+        try self.ssePrefix(ty);
+        try self.rexRaw(false, dst, src);
+        try self.b(0x0f);
+        try self.b(opcode);
+        try self.modrm(3, @fromBackingInt(@intCast(dst)), @as(u3, @truncate(src)));
+    }
+    fn movqToXmm(self: *FuncGen, xmm: u4, reg: Reg) EmitError!void {
+        try self.b(0x66);
+        try self.rexRaw(true, xmm, @backingInt(reg));
+        try self.b(0x0f);
+        try self.b(0x6e);
+        try self.modrm(3, @fromBackingInt(@intCast(xmm)), reg.low());
+    }
+    fn movqFromXmm(self: *FuncGen, reg: Reg, xmm: u4) EmitError!void {
+        try self.b(0x66);
+        try self.rexRaw(true, xmm, @backingInt(reg));
+        try self.b(0x0f);
+        try self.b(0x7e);
+        try self.modrm(3, @fromBackingInt(@intCast(xmm)), reg.low());
     }
     fn leaSlot(self: *FuncGen, reg: Reg, disp: i32) EmitError!void {
         try self.rex(true, reg, .rbp);
@@ -972,6 +1018,89 @@ const FuncGen = struct {
         try self.regReg(0x01, .rax, .rcx);
     }
 
+    fn cvtIntToDouble(self: *FuncGen, xmm: u4, reg: Reg) EmitError!void {
+        try self.b(0xf2);
+        try self.rexRaw(true, xmm, @backingInt(reg));
+        try self.bs(&.{ 0x0f, 0x2a }); // CVTSI2SD (2D is a different instr)
+        try self.modrm(3, @fromBackingInt(@intCast(xmm)), reg.low());
+    }
+    fn cvtDoubleToInt(self: *FuncGen, reg: Reg, xmm: u4) EmitError!void {
+        try self.b(0xf2);
+        try self.rexRaw(true, @backingInt(reg), xmm);
+        try self.bs(&.{ 0x0f, 0x2c });
+        try self.modrm(3, reg, @as(u3, @truncate(xmm)));
+    }
+    fn ucomi(self: *FuncGen, ty: sema.ScalarType, a: u4, breg: u4) EmitError!void {
+        // UCOMISD is 66 0F 2F (not F2); UCOMISS is F3 0F 2F.
+        // Encoding compares reg-field operand (a) against rm operand (breg).
+        try self.b(if (ty == .float and ty.float == .f32) 0xf3 else 0x66);
+        try self.rexRaw(false, a, breg);
+        try self.bs(&.{ 0x0f, 0x2f });
+        try self.modrm(3, @fromBackingInt(@intCast(a)), @as(u3, @truncate(breg)));
+    }
+    /// rax = u64(xmm) for a range-checked finite double in [0, 2^64).
+    /// Below 2^63 the direct conversion is exact; at/above it the
+    /// subtract-2^63 + sign-xor trick is exact (Sterbenz), and the naive
+    /// trick alone would round small values to 0.
+    fn cvtDoubleToU64(self: *FuncGen) EmitError!void {
+        const slow_label = self.next_label;
+        self.next_label += 1;
+        const done_label = self.next_label;
+        self.next_label += 1;
+        try self.loadConstDouble(1, 9223372036854775808.0);
+        try self.ucomi(.{ .float = .f64 }, 0, 1);
+        try self.jccPatch(0x2, .label, slow_label); // jb x < 2^63: direct path below is actually the slow label name; invert: jb = direct
+        // x >= 2^63: trick path.
+        try self.xmmArith(0x5c, 0, 1, .{ .float = .f64 }); // subsd xmm0, xmm1
+        try self.cvtDoubleToInt(.rax, 0);
+        try self.movRegImm(.rcx, @bitCast(@as(i64, std.math.minInt(i64))));
+        try self.regReg(0x31, .rax, .rcx);
+        try self.jmpPatch(.label, done_label);
+        try self.code.labels.put(self.emitter.allocator, slow_label, self.pos());
+        try self.cvtDoubleToInt(.rax, 0);
+        try self.code.labels.put(self.emitter.allocator, done_label, self.pos());
+    }
+    fn loadConstDouble(self: *FuncGen, xmm: u4, value: f64) EmitError!void {
+        try self.movRegImm(.rcx, @bitCast(value));
+        try self.movqToXmm(xmm, .rcx);
+    }
+    /// Float comparison into rax (0/1) with IEEE unordered handling:
+    /// ordered ops are false on NaN; not_equal is true on NaN.
+    fn floatCompare(self: *FuncGen, ty: sema.ScalarType, a: ir.ValueId, rhs: ir.ValueId, op: enum { less, greater, less_eq, greater_eq, equal, not_equal }) EmitError!void {
+        try self.loadXmmSlot(0, self.value_disp[a], ty);
+        try self.loadXmmSlot(1, self.value_disp[rhs], ty);
+        try self.ucomi(ty, 0, 1);
+        const false_label = self.next_label;
+        self.next_label += 1;
+        const end_label = self.next_label;
+        self.next_label += 1;
+        if (op == .not_equal) {
+            const true_label = self.next_label;
+            self.next_label += 1;
+            try self.jccPatch(0xa, .label, true_label); // jp -> true
+            try self.setccFromFlags(0x5); // setne
+            try self.jmpPatch(.label, end_label);
+            try self.code.labels.put(self.emitter.allocator, true_label, self.pos());
+            try self.movRegImm(.rax, 1);
+            try self.code.labels.put(self.emitter.allocator, end_label, self.pos());
+        } else {
+            try self.jccPatch(0xa, .label, false_label); // jp -> false
+            const cc: u8 = switch (op) {
+                .less => 0x2,
+                .greater => 0x7,
+                .less_eq => 0x6,
+                .greater_eq => 0x3,
+                .equal => 0x4,
+                .not_equal => unreachable,
+            };
+            try self.setccFromFlags(cc);
+            try self.jmpPatch(.label, end_label);
+            try self.code.labels.put(self.emitter.allocator, false_label, self.pos());
+            try self.bs(&.{ 0xb8, 0, 0, 0, 0 }); // mov eax, 0
+            try self.code.labels.put(self.emitter.allocator, end_label, self.pos());
+        }
+    }
+
     fn emitInstruction(self: *FuncGen, id: ir.ValueId, instruction: ir.Instruction) EmitError!void {
         switch (instruction.operation) {
             .constant => |value| {
@@ -982,6 +1111,15 @@ const FuncGen = struct {
                 try self.movRegImm(.rax, if (value) 1 else 0);
                 try self.storeRax(id);
             },
+            .float => |value| {
+                if (instruction.ty == .float and instruction.ty.float == .f32) {
+                    const bits32: u32 = @bitCast(@as(f32, @floatCast(value)));
+                    try self.movRegImm(.rax, @as(u64, bits32));
+                } else {
+                    try self.movRegImm(.rax, @bitCast(value));
+                }
+                try self.storeRax(id);
+            },
             .parameter => {
                 // Incoming registers were spilled in the prologue, so calls
                 // made while materializing earlier by-pointer parameters
@@ -989,7 +1127,10 @@ const FuncGen = struct {
                 const index = self.param_counter;
                 self.param_counter += 1;
                 const spill = self.param_spill_disp[index + @intFromBool(self.sret_disp != null)];
-                if (isByPointer(instruction.ty)) {
+                if (instruction.ty == .float) {
+                    try self.loadXmmSlot(0, spill, instruction.ty);
+                    try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                } else if (isByPointer(instruction.ty)) {
                     try self.loadSlot(.rcx, spill);
                     try self.callMemcpyFromReg(self.value_disp[id], .rcx, try self.emitter.sizeOf(instruction.ty));
                 } else {
@@ -1017,6 +1158,18 @@ const FuncGen = struct {
                 }
             },
             .add, .sub, .mul => |operands| {
+                if (instruction.ty == .float) {
+                    const opcode: u8 = switch (instruction.operation) {
+                        .add => 0x58,
+                        .sub => 0x5c,
+                        else => 0x59,
+                    };
+                    try self.loadXmmSlot(0, self.value_disp[operands[0]], instruction.ty);
+                    try self.loadXmmSlot(1, self.value_disp[operands[1]], instruction.ty);
+                    try self.xmmArith(opcode, 0, 1, instruction.ty);
+                    try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                    return;
+                }
                 const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
                 try self.loadValue(.rax, operands[0]);
                 try self.loadValue(.rcx, operands[1]);
@@ -1038,6 +1191,14 @@ const FuncGen = struct {
                 try self.storeRax(id);
             },
             .div, .mod => |operands| {
+                if (instruction.ty == .float) {
+                    if (instruction.operation != .div) return error.UnsupportedIrOperation;
+                    try self.loadXmmSlot(0, self.value_disp[operands[0]], instruction.ty);
+                    try self.loadXmmSlot(1, self.value_disp[operands[1]], instruction.ty);
+                    try self.xmmArith(0x5e, 0, 1, instruction.ty);
+                    try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                    return;
+                }
                 const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
                 const is_div = instruction.operation == .div;
                 try self.loadValue(.rax, operands[0]);
@@ -1082,6 +1243,13 @@ const FuncGen = struct {
                 try self.storeRax(id);
             },
             .negate => |operand| {
+                if (instruction.ty == .float) {
+                    try self.loadSlot(.rax, self.value_disp[operand]);
+                    try self.movRegImm(.rcx, if (instruction.ty.float == .f32) 0x8000_0000 else @bitCast(@as(i64, std.math.minInt(i64))));
+                    try self.regReg(0x31, .rax, .rcx);
+                    try self.storeRax(id);
+                    return;
+                }
                 const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
                 try self.loadValue(.rax, operand);
                 try self.movRegReg(.rdx, .rax);
@@ -1101,6 +1269,16 @@ const FuncGen = struct {
                 try self.storeRax(id);
             },
             .less_than, .greater_than, .less_or_equal, .greater_or_equal => |operands| {
+                if (self.scalarTypeOf(operands[0]) == .float) {
+                    try self.floatCompare(self.scalarTypeOf(operands[0]), operands[0], operands[1], switch (instruction.operation) {
+                        .less_than => .less,
+                        .greater_than => .greater,
+                        .less_or_equal => .less_eq,
+                        else => .greater_eq,
+                    });
+                    try self.storeRax(id);
+                    return;
+                }
                 const info = integerInfo(self.body.instructions[operands[0]].ty) orelse return error.UnsupportedIrOperation;
                 try self.loadValue(.rax, operands[0]);
                 try self.loadValue(.rcx, operands[1]);
@@ -1140,6 +1318,9 @@ const FuncGen = struct {
                         try self.regReg(0x31, .rax, .rcx);
                     }
                     try self.storeRax(id);
+                } else if (a_ty == .float) {
+                    try self.floatCompare(a_ty, operands[0], operands[1], if (instruction.operation == .equal) .equal else .not_equal);
+                    try self.storeRax(id);
                 } else if (isScalarSubset(a_ty)) {
                     try self.loadValue(.rax, operands[0]);
                     try self.loadValue(.rcx, operands[1]);
@@ -1149,7 +1330,93 @@ const FuncGen = struct {
                 } else return error.UnsupportedIrOperation;
             },
             .numeric_cast => |operand| {
+                const src_ty = self.scalarTypeOf(operand);
+                if (instruction.ty == .float) {
+                    const dst_kind = instruction.ty.float;
+                    if (src_ty == .float) {
+                        if (src_ty.float == dst_kind) {
+                            try self.loadXmmSlot(0, self.value_disp[operand], src_ty);
+                        } else if (dst_kind == .f64) {
+                            // f32 -> f64: cvtss2sd xmm0, xmm0
+                            try self.loadXmmSlot(0, self.value_disp[operand], src_ty);
+                            try self.bs(&.{ 0xf3, 0x0f, 0x5a, 0xc0 });
+                        } else {
+                            // f64 -> f32: trap when a finite source becomes infinite
+                            // (inf/NaN sources pass through, as in the interpreter).
+                            const skip_label = self.next_label;
+                            self.next_label += 1;
+                            try self.loadSlot(.rax, self.value_disp[operand]);
+                            try self.movRegReg(.rcx, .rax);
+                            try self.rex(true, .rax, .rcx);
+                            try self.bs(&.{ 0x48, 0xc1, 0xe9, 52 }); // shr rcx, 52 (exp bits incl sign in low)
+                            try self.movRegImm(.rdx, 0x7ff);
+                            try self.cmpReg(.rcx, .rdx);
+                            try self.jccPatch(0x4, .label, skip_label); // je inf/nan: skip trap
+                            try self.loadSlot(.rax, self.value_disp[operand]);
+                            try self.rex(true, .rax, .rcx);
+                            try self.bs(&.{ 0x48, 0x25, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }); // and rax, abs mask
+                            try self.movRegImm(.rdx, @bitCast(@as(f64, 3.4028234663852886e38)));
+                            try self.cmpReg(.rax, .rdx);
+                            try self.trapCond(0x7, .overflow); // ja finite-too-large
+                            try self.code.labels.put(self.emitter.allocator, skip_label, self.pos());
+                            try self.loadXmmSlot(0, self.value_disp[operand], src_ty);
+                            try self.bs(&.{ 0xf2, 0x0f, 0x5a, 0xc0 }); // cvtsd2ss xmm0, xmm0
+                        }
+                        try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                        return;
+                    }
+                    const src = integerInfo(src_ty) orelse return error.UnsupportedIrOperation;
+                    try self.loadValue(.rax, operand);
+                    if (src.signed or src.bits < 64) {
+                        try self.cvtIntToDouble(0, .rax);
+                    } else {
+                        // u64: negative-looking values adjust by 2^64.
+                        const signed_label = self.next_label;
+                        self.next_label += 1;
+                        const done_label = self.next_label;
+                        self.next_label += 1;
+                        try self.testReg(.rax);
+                        try self.jccPatch(0xd, .label, signed_label); // jns
+                        try self.cvtIntToDouble(0, .rax);
+                        try self.loadConstDouble(1, 18446744073709551616.0);
+                        try self.xmmArith(0x58, 0, 1, .{ .float = .f64 });
+                        try self.jmpPatch(.label, done_label);
+                        try self.code.labels.put(self.emitter.allocator, signed_label, self.pos());
+                        try self.cvtIntToDouble(0, .rax);
+                        try self.code.labels.put(self.emitter.allocator, done_label, self.pos());
+                    }
+                    if (dst_kind == .f32) try self.bs(&.{ 0xf2, 0x0f, 0x5a, 0xc0 }); // cvtsd2ss
+                    try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                    return;
+                }
                 const dst = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
+                if (src_ty == .float) {
+                    // Widen to double, range-check in double, then convert.
+                    if (src_ty.float == .f32) {
+                        try self.loadXmmSlot(0, self.value_disp[operand], src_ty);
+                        try self.bs(&.{ 0xf3, 0x0f, 0x5a, 0xc0 }); // cvtss2sd xmm0, xmm0
+                    } else {
+                        try self.loadXmmSlot(0, self.value_disp[operand], src_ty);
+                    }
+                    const lo_excl: f64 = if (dst.signed) -std.math.pow(f64, 2, @floatFromInt(@as(i32, @intCast(dst.bits - 1)))) - 1 else -1;
+                    const hi_excl: f64 = std.math.pow(f64, 2, @floatFromInt(@as(i32, @intCast(if (dst.signed) dst.bits - 1 else dst.bits))));
+                    try self.loadConstDouble(1, lo_excl);
+                    try self.ucomi(.{ .float = .f64 }, 0, 1);
+                    try self.trapCond(0xa, .overflow); // jp unordered
+                    try self.trapCond(0x6, .overflow); // jbe <= lo_excl
+                    try self.loadConstDouble(1, hi_excl);
+                    try self.ucomi(.{ .float = .f64 }, 0, 1);
+                    try self.trapCond(0xa, .overflow); // jp
+                    try self.trapCond(0x3, .overflow); // jae >= hi_excl
+                    if (dst.signed) {
+                        try self.cvtDoubleToInt(.rax, 0);
+                    } else {
+                        try self.cvtDoubleToU64();
+                    }
+                    try self.extendReg(.rax, instruction.ty);
+                    try self.storeRax(id);
+                    return;
+                }
                 try self.loadValue(.rax, operand);
                 try self.checkRange64(dst);
                 try self.extendReg(.rax, instruction.ty);
@@ -1163,21 +1430,38 @@ const FuncGen = struct {
                 const sig = try emitter.signatureFor(entry);
                 if (sig.count != args.len) return error.InvalidIr;
                 const sret = if (sig.result) |ty| isByPointer(ty) else false;
-                var reg_index: usize = 0;
+                // Assign SysV registers: integer-class and xmm counters are
+                // independent; sret consumes the first integer register.
+                var int_assign: [6]usize = @splat(0);
+                var xmm_assign: [6]u4 = @splat(0);
+                {
+                    var next_int: usize = @intFromBool(sret);
+                    var next_xmm: u4 = 0;
+                    for (sig.params[0..sig.count], 0..) |param_ty, i| {
+                        if (param_ty == .float) {
+                            xmm_assign[i] = next_xmm;
+                            next_xmm += 1;
+                        } else {
+                            int_assign[i] = next_int;
+                            next_int += 1;
+                        }
+                    }
+                    if (next_int > arg_regs.len or next_xmm > 8) return error.UnsupportedIrOperation;
+                }
                 if (sret) {
                     // The result value's own slot is the sret destination.
                     try self.leaSlot(arg_regs[0], self.value_disp[id]);
-                    reg_index = 1;
                 }
-                if (reg_index + args.len > arg_regs.len) return error.UnsupportedIrOperation;
                 var i: usize = args.len;
                 while (i > 0) {
                     i -= 1;
-                    const reg = arg_regs[reg_index + i];
-                    if (isByPointer(sig.params[i])) {
-                        try self.leaSlot(reg, self.value_disp[args[i]]);
+                    const param_ty = sig.params[i];
+                    if (param_ty == .float) {
+                        try self.loadXmmSlot(xmm_assign[i], self.value_disp[args[i]], param_ty);
+                    } else if (isByPointer(param_ty)) {
+                        try self.leaSlot(arg_regs[int_assign[i]], self.value_disp[args[i]]);
                     } else {
-                        try self.loadValue(reg, args[i]);
+                        try self.loadValue(arg_regs[int_assign[i]], args[i]);
                     }
                 }
                 // Defined-natively externals (read_text etc.) are appended as
@@ -1193,7 +1477,9 @@ const FuncGen = struct {
                     try self.imm32(0);
                     try self.code.patches.append(emitter.allocator, .{ .pos = at, .kind = .func_call, .target = @intCast(entry_index + FuncGen.extern_bias) });
                 }
-                if (!sret and instruction.ty != .unit) try self.storeRax(id);
+                if (instruction.ty == .float) {
+                    try self.storeXmmSlot(self.value_disp[id], 0, instruction.ty);
+                } else if (!sret and instruction.ty != .unit) try self.storeRax(id);
             },
             .string => |range| {
                 const bytes = self.body.string_bytes[range.start..][0..range.count];
@@ -1489,7 +1775,9 @@ const FuncGen = struct {
     fn emitTerminator(self: *FuncGen, terminator: ir.Procedure.Terminator) EmitError!void {
         switch (terminator.operation) {
             .return_value => |value| {
-                if (self.sret_disp) |disp| {
+                if (self.body.result_type != null and self.body.result_type.? == .float) {
+                    try self.loadXmmSlot(0, self.value_disp[value], self.body.result_type.?);
+                } else if (self.sret_disp) |disp| {
                     const size = try self.emitter.sizeOf(self.body.result_type.?);
                     try self.loadSlot(.rcx, disp);
                     try self.callMemcpySlots(.rcx, self.value_disp[value], size);
@@ -1527,13 +1815,25 @@ const FuncGen = struct {
             try self.imm32(@intCast(frame_size));
         }
         // Spill incoming argument registers before any instruction can call.
-        var param_count: usize = 0;
-        for (self.body.instructions) |instruction| {
-            if (instruction.operation == .parameter) param_count += 1;
-        }
-        const reg_count = param_count + @intFromBool(self.sret_disp != null);
-        for (0..reg_count) |i| {
-            try self.storeSlot(self.param_spill_disp[i], arg_regs[i]);
+        // Integer-class and xmm-class counters advance independently (SysV);
+        // spill slot index is by parameter ordinal (sret occupies slot 0).
+        {
+            var int_reg: usize = @intFromBool(self.sret_disp != null);
+            var xmm_reg: u4 = 0;
+            var ordinal: usize = 0;
+            if (self.sret_disp) |disp| try self.storeSlot(disp, arg_regs[0]);
+            for (self.body.instructions) |instruction| {
+                if (instruction.operation != .parameter) continue;
+                const spill = self.param_spill_disp[ordinal + @intFromBool(self.sret_disp != null)];
+                if (instruction.ty == .float) {
+                    try self.storeXmmSlot(spill, xmm_reg, instruction.ty);
+                    xmm_reg += 1;
+                } else {
+                    try self.storeSlot(spill, arg_regs[int_reg]);
+                    int_reg += 1;
+                }
+                ordinal += 1;
+            }
         }
         for (self.body.blocks) |block| {
             try self.block_pos.put(allocator, @intCast(self.block_pos.count()), self.pos());
@@ -1578,7 +1878,7 @@ const FuncGen = struct {
 fn makeGen(emitter: *const Emitter, body: ir.Procedure) EmitError!FuncGen {
     const allocator = emitter.allocator;
     var cursor: i32 = 0;
-    const param_spill_disp = try allocator.alloc(i32, arg_regs.len);
+    const param_spill_disp = try allocator.alloc(i32, 8); // 6 params + sret + slack
     errdefer allocator.free(param_spill_disp);
     for (param_spill_disp) |*disp| {
         cursor -= 8;
@@ -1630,7 +1930,7 @@ fn validateModule(module: *const ir.Module) EmitError!void {
             }
             for (body.instructions) |instruction| {
                 if (!isSupportedType(instruction.ty)) return error.UnsupportedIrOperation;
-                if (instruction.operation == .parameter) regs_used += 1;
+                if (instruction.operation == .parameter and instruction.ty != .float) regs_used += 1;
             }
             if (regs_used > arg_regs.len) return error.UnsupportedIrOperation;
         } else {
@@ -2399,7 +2699,117 @@ fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     return gen.code;
 }
 
-fn genPrint(emitter: *const Emitter, signed: bool) EmitError!FuncCode {
+/// print_f64(xmm0): decimal rendering mirroring std.io's print_f64
+/// (integer part via print_unsigned, up to 10 fractional digits, trailing
+/// zeros dropped by construction). Non-finite values trap overflow, as the
+/// interpreter's u64 cast of inf/NaN does.
+fn genPrintF64(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const positive_label: u32 = 0;
+    const done_label: u32 = 1;
+    const trap_label: u32 = 2;
+    const loop_label: u32 = 3;
+    const done_digits_label: u32 = 4;
+    try gen.b(0x55);
+    try gen.bs(&.{ 0x48, 0x89, 0xe5 });
+    try gen.bs(&.{ 0x48, 0x81, 0xec, 48, 0, 0, 0 }); // sub rsp, 48
+    try gen.storeXmmSlot(-8, 0, .{ .float = .f64 });
+    // NaN check: ucomisd x, x sets PF on unordered.
+    try gen.ucomi(.{ .float = .f64 }, 0, 0);
+    try gen.jccPatch(0xa, .label, trap_label); // jp
+    // Inf check: convert would overflow anyway via whole-part range; the
+    // sign/whole conversion below traps through the same path when the
+    // truncated value is out of u64 range (cvttsd2si saturates to INT64_MIN
+    // only for >i64max; inf converts to INT64_MIN then XOR trick yields
+    // 2^63 -- wrong). Guard: |x| >= 2^64 traps.
+    try gen.loadConstDouble(1, 18446744073709551616.0);
+    try gen.ucomi(.{ .float = .f64 }, 0, 1);
+    try gen.jccPatch(0x3, .label, trap_label); // jae >= 2^64 (also after fabs below for negatives)
+    // Sign: ucomisd x, 0; jae positive (also catches -0.0 as positive, fine).
+    try gen.bs(&.{ 0x66, 0x0f, 0xef, 0xc9 }); // pxor xmm1, xmm1
+    try gen.ucomi(.{ .float = .f64 }, 0, 1);
+    try gen.jccPatch(0x3, .label, positive_label); // jae
+    // Negative: print '-', flip sign bit in the stored copy.
+    try gen.leaRodata(.rsi, rodata_minus);
+    try gen.movRegImm(.rdx, 1);
+    try gen.callPatch(.write_stdout_call, 0);
+    try gen.loadSlot(.rax, -8);
+    try gen.movRegImm(.rcx, @bitCast(@as(i64, std.math.minInt(i64))));
+    try gen.regReg(0x31, .rax, .rcx);
+    try gen.storeSlot(-8, .rax);
+    // |x| >= 2^64 check for negatives (sign flipped copy).
+    try gen.loadXmmSlot(0, -8, .{ .float = .f64 });
+    try gen.loadConstDouble(1, 18446744073709551616.0);
+    try gen.ucomi(.{ .float = .f64 }, 0, 1);
+    try gen.jccPatch(0x3, .label, trap_label);
+    try gen.code.labels.put(emitter.allocator, positive_label, gen.pos());
+    // whole = u64(x) (branched conversion; see cvtDoubleToU64).
+    // Keep its allocated labels clear of this function's hardcoded 0-4.
+    gen.next_label = 100;
+    try gen.loadXmmSlot(0, -8, .{ .float = .f64 });
+    try gen.cvtDoubleToU64();
+    try gen.storeSlot(-16, .rax);
+    try gen.movRegReg(.rdi, .rax);
+    try gen.callPatch(.print_u64_raw_call, 0);
+    // frac = x - f64(whole) into [rbp-24]
+    try gen.loadXmmSlot(0, -8, .{ .float = .f64 });
+    try gen.bs(&.{ 0xf2, 0x48, 0x0f, 0x2a, 0x4d, 0xf0 }); // cvtsi2sd xmm1, [rbp-16]
+    try gen.xmmArith(0x5c, 0, 1, .{ .float = .f64 });
+    try gen.storeXmmSlot(-24, 0, .{ .float = .f64 });
+    // frac == 0 -> done
+    try gen.bs(&.{ 0x66, 0x0f, 0xef, 0xc9 });
+    try gen.ucomi(.{ .float = .f64 }, 0, 1);
+    try gen.jccPatch(0x4, .label, done_label);
+    // Buffer at rsp: '.' then digits.
+    try gen.movRegReg(.rbx, .rsp);
+    try gen.bs(&.{ 0xc6, 0x03, 0x2e }); // mov byte [rbx], '.'
+    try gen.bs(&.{ 0x48, 0xff, 0xc3 }); // inc rbx
+    try gen.loadConstDouble(2, 10.0);
+    try gen.xorZero(.r8);
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.loadXmmSlot(0, -24, .{ .float = .f64 });
+    try gen.bs(&.{ 0x66, 0x0f, 0xef, 0xc9 });
+    try gen.ucomi(.{ .float = .f64 }, 0, 1);
+    try gen.jccPatch(0x4, .label, done_digits_label); // je frac==0
+    try gen.movRegImm(.rcx, 10);
+    try gen.cmpReg(.r8, .rcx);
+    try gen.jccPatch(0x3, .label, done_digits_label); // jae 10 digits
+    try gen.xmmArith(0x59, 0, 2, .{ .float = .f64 }); // mulsd xmm0, xmm2(10)
+    try gen.cvtDoubleToInt(.rax, 0);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.cvtIntToDouble(1, .rcx);
+    try gen.xmmArith(0x5c, 0, 1, .{ .float = .f64 });
+    try gen.storeXmmSlot(-24, 0, .{ .float = .f64 });
+    try gen.addRegImm8(.rcx, 48);
+    try gen.bs(&.{ 0x88, 0x0b }); // mov [rbx], cl
+    try gen.bs(&.{ 0x48, 0xff, 0xc3 }); // inc rbx
+    try gen.bs(&.{ 0x49, 0xff, 0xc0 }); // inc r8
+    try gen.jmpPatch(.label, loop_label);
+    try gen.code.labels.put(emitter.allocator, done_digits_label, gen.pos());
+    try gen.movRegReg(.rsi, .rsp);
+    try gen.movRegReg(.rdx, .rbx);
+    try gen.regReg(0x29, .rdx, .rsp);
+    try gen.callPatch(.write_stdout_call, 0);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.leaRodata(.rsi, rodata_newline);
+    try gen.movRegImm(.rdx, 1);
+    try gen.callPatch(.write_stdout_call, 0);
+    try gen.bs(&.{ 0xc9, 0xc3 });
+    try gen.code.labels.put(emitter.allocator, trap_label, gen.pos());
+    try gen.leaRodata(.rsi, rodata_offsets[@backingInt(TrapKind.overflow)]);
+    try gen.movRegImm(.rdx, 8);
+    try gen.callPatch(.trap_call, 0);
+    try gen.bs(&.{ 0xc9, 0xc3 });
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn genPrint(emitter: *const Emitter, signed: bool, newline: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     const loop_label: u32 = 0;
     try gen.b(0x55);
@@ -2451,17 +2861,18 @@ fn genPrint(emitter: *const Emitter, signed: bool) EmitError!FuncCode {
     try gen.imm32(1);
     try gen.bs(&.{ 0x48, 0xc7, 0xc7 });
     try gen.imm32(1);
-    // newline
     try gen.bs(&.{ 0x0f, 0x05 }); // syscall write buffer
-    // write "\n": push byte? use stack slot: mov byte [rsp], 10; lea rsi,[rsp]; mov edx,1; mov eax,1; mov edi,1; syscall
-    try gen.bs(&.{ 0xc6, 0x04, 0x24, 0x0a }); // mov byte ptr [rsp], 10
-    try gen.movRegReg(.rsi, .rsp);
-    try gen.movRegImm(.rdx, 1);
-    try gen.b(0xb8);
-    try gen.imm32(1);
-    try gen.bs(&.{ 0x48, 0xc7, 0xc7 });
-    try gen.imm32(1);
-    try gen.bs(&.{ 0x0f, 0x05 });
+    if (newline) {
+        // write "\n": mov byte [rsp], 10; lea rsi,[rsp]; mov edx,1; mov eax,1; mov edi,1; syscall
+        try gen.bs(&.{ 0xc6, 0x04, 0x24, 0x0a });
+        try gen.movRegReg(.rsi, .rsp);
+        try gen.movRegImm(.rdx, 1);
+        try gen.b(0xb8);
+        try gen.imm32(1);
+        try gen.bs(&.{ 0x48, 0xc7, 0xc7 });
+        try gen.imm32(1);
+        try gen.bs(&.{ 0x0f, 0x05 });
+    }
     try gen.bs(&.{ 0xc9, 0xc3 }); // leave; ret
     // Resolve label patches.
     for (gen.code.patches.items) |*patch| {
@@ -2541,7 +2952,12 @@ fn genShim(emitter: *const Emitter, entry_result: ?sema.ScalarType) EmitError!Fu
     // Helper (inline closure as a block): print a scalar payload in rax.
     const printScalar = struct {
         fn call(g: *FuncGen, ty: sema.ScalarType) EmitError!void {
-            if (ty == .boolean) {
+            if (ty == .float) {
+                // rax holds the payload bits on the wrapper path.
+                try g.movqToXmm(0, .rax);
+                if (ty.float == .f32) try g.bs(&.{ 0xf3, 0x0f, 0x5a, 0xc0 }); // cvtss2sd xmm0, xmm0
+                try g.callPatch(.print_f64_call, 0);
+            } else if (ty == .boolean) {
                 const false_label: u32 = 90;
                 const done_label: u32 = 91;
                 try g.testReg(.rax);
@@ -2600,6 +3016,10 @@ fn genShim(emitter: *const Emitter, entry_result: ?sema.ScalarType) EmitError!Fu
             try gen.movRegImm(.rdx, 1);
             try gen.callPatch(.write_stdout_call, 0);
         }
+    } else if (result_ty == .float) {
+        // Direct float result already sits in xmm0; widen f32 for print_f64.
+        if (result_ty.float == .f32) try gen.bs(&.{ 0xf3, 0x0f, 0x5a, 0xc0 }); // cvtss2sd xmm0, xmm0
+        try gen.callPatch(.print_f64_call, 0);
     } else {
         try printScalar.call(&gen, result_ty);
     }
@@ -2636,7 +3056,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         }
     }
     const ext_needs = scanDefinedExterns(module);
-    var next_helper = body_count + 12;
+    var next_helper = body_count + 14;
     var emitter: Emitter = .{
         .allocator = allocator,
         .module = module,
@@ -2652,6 +3072,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .memcmp_index = body_count + 9,
         .trim_index = body_count + 10,
         .lowercase_index = body_count + 11,
+        .print_f64_index = body_count + 12,
+        .print_raw_index = body_count + 13,
         .body_ordinals = body_ordinals,
         .types = module.program.checked.record_types,
     };
@@ -2830,8 +3252,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         }
     }
     try funcs.append(allocator, try genTrap(&emitter));
-    try funcs.append(allocator, try genPrint(&emitter, true));
-    try funcs.append(allocator, try genPrint(&emitter, false));
+    try funcs.append(allocator, try genPrint(&emitter, true, true));
+    try funcs.append(allocator, try genPrint(&emitter, false, true));
     try funcs.append(allocator, try genWriteStdout(&emitter));
     try funcs.append(allocator, try genMemcpy(&emitter));
     try funcs.append(allocator, try genMemset(&emitter));
@@ -2841,6 +3263,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     try funcs.append(allocator, try genMemcmp(&emitter));
     try funcs.append(allocator, try genTrim(&emitter));
     try funcs.append(allocator, try genLowercase(&emitter));
+    try funcs.append(allocator, try genPrintF64(&emitter));
+    try funcs.append(allocator, try genPrint(&emitter, false, false)); // raw unsigned, no newline (for print_f64)
     if (emitter.read_text_index != null) try funcs.append(allocator, try genReadText(&emitter));
     if (emitter.write_text_index != null) try funcs.append(allocator, try genWriteText(&emitter));
     if (emitter.print_text_index != null) try funcs.append(allocator, try genPrintExt(&emitter, 1));
@@ -2905,7 +3329,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
 
     // Symbol table: 0 null, 1 .text, 2 .rodata, 3 .bss, locals, then globals
     // (user funcs, main shim, defined externals), then undefined externs.
-    const first_global: u32 = 4 + 12;
+    const first_global: u32 = 4 + 14;
     var syms: std.ArrayList(Sym) = .empty;
     defer syms.deinit(allocator);
     try syms.append(allocator, .{ .name = "", .info = 0, .shndx = 0, .value = 0, .size = 0 });
@@ -2925,6 +3349,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_memcmp", .idx = emitter.memcmp_index },
         .{ .name = "ko_trim", .idx = emitter.trim_index },
         .{ .name = "ko_lowercase", .idx = emitter.lowercase_index },
+        .{ .name = "ko_print_f64", .idx = emitter.print_f64_index },
+        .{ .name = "ko_print_u64_raw", .idx = emitter.print_raw_index },
     };
     for (local_funcs) |lf| {
         try syms.append(allocator, .{ .name = lf.name, .info = 0x02, .shndx = 1, .value = func_offsets[lf.idx], .size = @intCast(funcs.items[lf.idx].bytes.items.len) });
@@ -3025,6 +3451,16 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
                 },
                 .memcmp_call => {
                     const target_pos = func_offsets[emitter.memcmp_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .print_f64_call => {
+                    const target_pos = func_offsets[emitter.print_f64_index];
+                    const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
+                    std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
+                },
+                .print_u64_raw_call => {
+                    const target_pos = func_offsets[emitter.print_raw_index];
                     const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, global_pos) + 4));
                     std.mem.writeInt(i32, func.bytes.items[patch.pos..][0..4], disp, .little);
                 },
@@ -3350,8 +3786,34 @@ test "x86 comparisons zero-extend setcc results" {
     try expectX86(std.testing.allocator, "main :: () -> u64 { if 1007 == 1007 && 1007 != 5 { return 42; } return 0; }", null, "42\n");
 }
 
-test "x86 emission rejects unsupported subsets instead of guessing" {
-    try std.testing.expectError(error.UnsupportedIrOperation, emitSourceObject(std.testing.allocator, "main :: () -> f64 { return 1.5; }"));
+test "x86 emission runs floats natively" {
+    // Arithmetic + shim decimal printing.
+    try expectX86(std.testing.allocator, "main :: () -> f64 { return 1.5 + 2.25; }", null, "3.75\n");
+    try expectX86(std.testing.allocator, "main :: () -> f64 { return 61.75; }", null, "61.75\n");
+    try expectX86(std.testing.allocator, "main :: () -> f64 { return -2.5 * 4.0; }", null, "-10\n");
+    // f32 arithmetic and widening.
+    try expectX86(std.testing.allocator, "main :: () -> f32 { a: f32 = 1.5; return a + 2.25; }", null, "3.75\n");
+    // Comparisons incl. NaN (unordered): every ordered comparison is false.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    nan := 0.0 / 0.0;
+        \\    if nan == nan { return 1; }
+        \\    if nan != nan { return 42; }
+        \\    return 0;
+        \\}
+    , null, "42\n");
+    try expectX86(std.testing.allocator, "main :: () -> u64 { if 1.5 < 2.5 && 2.5 >= 2.5 { return 42; } return 0; }", null, "42\n");
+    // Casts both directions, incl. u64-range values and narrowing traps.
+    try expectX86(std.testing.allocator, "main :: () -> u64 { v := u64(61.75); return v; }", null, "61\n");
+    try expectX86(std.testing.allocator, "main :: () -> f64 { n: u64 = 42; return f64(n) + 0.5; }", null, "42.5\n");
+    // Largest f64 below 2^64 round-trips exactly; u64::MAX itself rounds up
+    // to 2^64 and correctly traps overflow in both engines.
+    try expectX86(std.testing.allocator, "main :: () -> u64 { big: u64 = 18446744073709549568; return u64(f64(big)); }", null, "18446744073709549568\n");
+    // Float parameters through xmm registers (mixed with integer params).
+    try expectX86(std.testing.allocator,
+        \\mix :: (a: u64, x: f64, b: u64) -> f64 { return f64(a) + x + f64(b); }
+        \\main :: () -> f64 { return mix(1, 0.5, 2); }
+    , null, "3.5\n");
 }
 
 test "x86 emission runs aggregates, slices, and enums natively" {
