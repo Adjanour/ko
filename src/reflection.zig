@@ -94,14 +94,29 @@ pub const GeneratedDiagnostic = struct {
     /// Set when a handler invoked `compile_error(message)`: the message is
     /// the diagnostic, attributed to the generating site.
     compile_error_message: ?[]const u8 = null,
+    /// True when `generation_site` has been remapped from build-program
+    /// coordinates into entry-source coordinates (inline extraction);
+    /// `generation_source_start` is then 0 and the site prints against the
+    /// entry file.
+    generation_site_in_entry: bool = false,
     /// Index into the original file graph for diagnostics in handwritten source.
     file: ?usize = null,
+
+    /// Free the owned compile_error message (allocated from the backing
+    /// allocator passed to compile*). Call after printing.
+    pub fn deinit(self: *GeneratedDiagnostic, allocator: std.mem.Allocator) void {
+        if (self.compile_error_message) |message| allocator.free(message);
+        self.compile_error_message = null;
+    }
 };
 
 const Submission = struct {
     record_type: ?TypeId,
     source: [:0]const u8,
     generation_site: Ast.Span,
+    /// True when generation_site is in entry-source coordinates (remapped
+    /// from build-program coordinates at emit time).
+    site_in_entry: bool = false,
     module: usize,
 };
 
@@ -162,24 +177,34 @@ pub fn compileGraph(
     return compileInputs(backing, target, "", metaprogram, "", graph, limits, diagnostic);
 }
 
-/// True when `word` appears in `text` delimited by non-identifier bytes
-/// (or text boundaries). Used for build-closure extraction: over-inclusion
-/// (a name mentioned in a comment or string) is safe, under-inclusion is not.
-fn containsWord(text: []const u8, word: []const u8) bool {
-    if (word.len == 0 or word.len > text.len) return false;
-    var start: usize = 0;
-    while (std.mem.indexOfPos(u8, text, start, word)) |at| {
-        const before_ok = at == 0 or !isIdentByte(text[at - 1]);
-        const after_at = at + word.len;
-        const after_ok = after_at == text.len or !isIdentByte(text[after_at]);
-        if (before_ok and after_ok) return true;
-        start = at + 1;
+/// Collect names referenced by the subtree at `root` in a single-file Ast:
+/// identifier spellings plus named-type last segments. Build-closure
+/// extraction uses these sets (an earlier text scan over-approximated,
+/// pulling in declarations merely mentioned in comments or strings).
+fn collectRefs(ast: *const Ast, root: Ast.NodeIndex, allocator: std.mem.Allocator, out: *std.StringHashMapUnmanaged(void)) !void {
+    var stack: std.ArrayList(Ast.NodeIndex) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    while (stack.pop()) |current| {
+        switch (ast.nodes.items(.tag)[current]) {
+            .identifier => _ = try out.getOrPut(allocator, ast.tokenText(ast.nodes.items(.main_token)[current])),
+            .type_named => {
+                const start = ast.nodes.items(.main_token)[current];
+                const end = ast.nodes.items(.data)[current].token;
+                if (end > start) _ = try out.getOrPut(allocator, ast.tokenText(end - 1));
+            },
+            else => {},
+        }
+        switch (ast.nodes.items(.data)[current]) {
+            .node_range => |range| for (ast.extra_data.items[range.start..range.end]) |child| try stack.append(allocator, child),
+            .node => |child| try stack.append(allocator, child),
+            .node_and_node => |pair| {
+                try stack.append(allocator, pair[0]);
+                try stack.append(allocator, pair[1]);
+            },
+            else => {},
+        }
     }
-    return false;
-}
-
-fn isIdentByte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 /// True when `text` has a top-level declaration of `name` (`name ::` at a
@@ -236,6 +261,7 @@ fn compileInputs(
         .source = &generated,
         .submissions = &submissions,
         .allocator = allocator,
+        .backing = backing,
         .limits = limits,
         .diagnostic = diagnostic,
         .loop_budget = &loop_budget,
@@ -248,6 +274,10 @@ fn compileInputs(
     // Names the metaprogram source already declares win over extracted ones.
     var extracted: std.ArrayList(u8) = .empty;
     defer extracted.deinit(allocator);
+    // Entry-source offset chunks (extracted-relative for now; rebased by
+    // the host-signature length once the build source is assembled).
+    var site_chunks: std.ArrayList(Generation.SiteChunk) = .empty;
+    defer site_chunks.deinit(allocator);
     var comptime_names: std.ArrayList([]const u8) = .empty;
     defer comptime_names.deinit(allocator);
     if (graph) |input| {
@@ -278,13 +308,20 @@ fn compileInputs(
             @memset(included, false);
             var queue: std.ArrayList(usize) = .empty;
             defer queue.deinit(allocator);
-            var seed_texts: std.ArrayList([]const u8) = .empty;
-            defer seed_texts.deinit(allocator);
+            const decl_refs = try allocator.alloc(std.StringHashMapUnmanaged(void), decl_count);
+            for (decl_refs) |*refs| refs.* = .empty;
+            defer for (decl_refs) |*refs| refs.deinit(allocator);
+            var seed_refs: std.ArrayList(std.StringHashMapUnmanaged(void)) = .empty;
+            defer {
+                for (seed_refs.items) |*refs| refs.deinit(allocator);
+                seed_refs.deinit(allocator);
+            }
             for (children) |child| {
                 const tag = ast.nodes.items(.tag)[child];
                 if (tag == .comptime_decl) {
-                    const span = ast.spans.items[child];
-                    try seed_texts.append(allocator, ast.source[span.start..span.end]);
+                    var refs: std.StringHashMapUnmanaged(void) = .empty;
+                    try collectRefs(ast, child, allocator, &refs);
+                    try seed_refs.append(allocator, refs);
                     continue;
                 }
                 if (tag != .named_decl) continue;
@@ -296,6 +333,7 @@ fn compileInputs(
                 const span = ast.spans.items[child];
                 decl_names[ordinal] = name;
                 decl_texts[ordinal] = ast.source[span.start..span.end];
+                try collectRefs(ast, child, allocator, &decl_refs[ordinal]);
                 if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "type_decl_checked") or std.mem.eql(u8, name, "enum_decl_checked")) {
                     included[ordinal] = true;
                     try queue.append(allocator, ordinal);
@@ -304,16 +342,16 @@ fn compileInputs(
             var seed_cursor: usize = 0;
             var queue_cursor: usize = 0;
             while (true) {
-                const text: []const u8 = if (seed_cursor < seed_texts.items.len) blk: {
+                const refs: *const std.StringHashMapUnmanaged(void) = if (seed_cursor < seed_refs.items.len) blk: {
                     defer seed_cursor += 1;
-                    break :blk seed_texts.items[seed_cursor];
+                    break :blk &seed_refs.items[seed_cursor];
                 } else if (queue_cursor < queue.items.len) blk: {
                     defer queue_cursor += 1;
-                    break :blk decl_texts[queue.items[queue_cursor]];
+                    break :blk &decl_refs[queue.items[queue_cursor]];
                 } else break;
                 for (decl_names, 0..) |candidate, ordinal| {
                     if (candidate.len == 0 or included[ordinal]) continue;
-                    if (containsWord(text, candidate)) {
+                    if (refs.contains(candidate)) {
                         included[ordinal] = true;
                         try queue.append(allocator, ordinal);
                     }
@@ -328,6 +366,11 @@ fn compileInputs(
                     const brace = std.mem.indexOfScalar(u8, text, '{') orelse continue;
                     const synth = try std.fmt.allocPrint(allocator, "__comptime_{d}", .{comptime_names.items.len});
                     try comptime_names.append(allocator, synth);
+                    try site_chunks.append(allocator, .{
+                        .build_start = std.math.cast(u32, extracted.items.len + synth.len + " :: () ".len) orelse return error.SourceTooLarge,
+                        .entry_start = span.start + @as(u32, @intCast(brace)),
+                        .len = std.math.cast(u32, text.len - brace) orelse return error.SourceTooLarge,
+                    });
                     try extracted.appendSlice(allocator, synth);
                     try extracted.appendSlice(allocator, " :: () ");
                     try extracted.appendSlice(allocator, text[brace..]);
@@ -337,6 +380,12 @@ fn compileInputs(
                 if (ast.nodes.items(.tag)[child] != .named_decl) continue;
                 const ordinal = decl_ordinal.get(child) orelse continue;
                 if (!included[ordinal]) continue;
+                const span = ast.spans.items[child];
+                try site_chunks.append(allocator, .{
+                    .build_start = std.math.cast(u32, extracted.items.len) orelse return error.SourceTooLarge,
+                    .entry_start = span.start,
+                    .len = span.end - span.start,
+                });
                 try extracted.appendSlice(allocator, decl_texts[ordinal]);
                 try extracted.append(allocator, '\n');
             }
@@ -406,6 +455,9 @@ fn compileInputs(
         .end = std.math.cast(u32, metaprogram_start) orelse return error.SourceTooLarge,
     };
     generation.metaprogram_start = metaprogram_start;
+    // Rebase extracted-relative chunks by the host-signature length.
+    for (site_chunks.items) |*chunk| chunk.build_start += @intCast(metaprogram_start);
+    generation.site_chunks = try site_chunks.toOwnedSlice(allocator);
     const build_queries: Services = .{ .tables = services.tables };
     var build_failure: ?interpreter.Diagnostic = null;
     var build_program = interpreter.Program.initWithConstantHostAndBudget(
@@ -419,10 +471,12 @@ fn compileInputs(
     ) catch |err| {
         const budget_exhausted = if (build_failure) |problem| isLoopBudgetFailure(problem) else false;
         if (diagnostic) |out| if (build_failure) |problem| {
+            const remapped = remapDiagnostic(&generation, problem);
             out.* = .{
                 .phase = .metaprogram,
-                .diagnostic = problem,
-                .source_start = metaprogram_start,
+                .diagnostic = remapped.diagnostic,
+                .source_start = if (remapped.mapped) 0 else metaprogram_start,
+                .file = if (remapped.mapped) 0 else null,
                 .limit_exceeded = if (budget_exhausted) .loop_iterations else null,
             };
         };
@@ -448,7 +502,8 @@ fn compileInputs(
                 submissions.items[submissions.items.len - 1].generation_site
             else
                 build_program.procedureSpan("type_decl_checked") orelse build_program.procedureSpan("enum_decl_checked") orelse metaprogram_start_span;
-            reportGenerationLimit(&generation, .generation_waves, origin);
+            const origin_in_entry = submissions.items.len != 0 and submissions.items[submissions.items.len - 1].site_in_entry;
+            reportGenerationLimit(&generation, .generation_waves, origin, origin_in_entry);
             return error.GenerationLimitExceeded;
         }
         // Computed records have layouts and metadata, but no declaration event of their own.
@@ -497,7 +552,8 @@ fn compileInputs(
                         .diagnostic = problem,
                         .fragment_relative = true,
                         .generation_site = submission.generation_site,
-                        .generation_source_start = metaprogram_start,
+                        .generation_site_in_entry = submission.site_in_entry,
+                        .generation_source_start = if (submission.site_in_entry) 0 else metaprogram_start,
                     };
                 };
                 return err;
@@ -647,7 +703,8 @@ fn appendGraphSubmissions(
                     },
                     .fragment_relative = true,
                     .generation_site = submission.generation_site,
-                    .generation_source_start = metaprogram_start,
+                    .generation_site_in_entry = submission.site_in_entry,
+                    .generation_source_start = if (submission.site_in_entry) 0 else metaprogram_start,
                 };
                 break;
             };
@@ -681,7 +738,8 @@ fn attributeGraphDiagnostic(
             .source_start = file.source.start,
             .diagnostic = diagnostic,
             .generation_site = submission.generation_site,
-            .generation_source_start = metaprogram_start,
+            .generation_site_in_entry = submission.site_in_entry,
+            .generation_source_start = if (submission.site_in_entry) 0 else metaprogram_start,
         };
     } else {
         out.* = .{ .phase = .runtime, .source_start = file.source.start, .diagnostic = diagnostic };
@@ -713,21 +771,27 @@ fn dispatch(
     generation.record_type = record_type;
     runBuildProcedure(program, services, callback, arguments) catch |err| {
         if (err == error.LoopBudgetExceeded) {
-            reportGenerationLimit(generation, .loop_iterations, span);
+            reportGenerationLimit(generation, .loop_iterations, span, false);
             return error.GenerationLimitExceeded;
         }
         if (err != error.OutOfMemory) {
             if (generation.diagnostic) |out| {
-                if (out.* == null) out.* = .{
-                    .phase = .metaprogram,
-                    .record_type = record_type,
-                    .source_start = generation.metaprogram_start,
-                    .diagnostic = .{ .type_check = .{
-                        .span = span,
-                        .kind = .callback_execution,
-                        .execution_error = err,
-                    } },
-                };
+                if (out.* == null) {
+                    const mapped = generation.remapSite(span);
+                    out.* = .{
+                        .phase = .metaprogram,
+                        .record_type = record_type,
+                        .source_start = if (mapped.mapped) 0 else generation.metaprogram_start,
+                        .generation_site = mapped.span,
+                        .generation_site_in_entry = mapped.mapped,
+                        .generation_source_start = if (mapped.mapped) 0 else generation.metaprogram_start,
+                        .diagnostic = .{ .type_check = .{
+                            .span = mapped.span,
+                            .kind = .callback_execution,
+                            .execution_error = err,
+                        } },
+                    };
+                }
             }
         }
         return err;
@@ -791,7 +855,8 @@ fn attributeDiagnostic(
                 .diagnostic = problem,
                 .source_start = start,
                 .generation_site = submission.generation_site,
-                .generation_source_start = generation_source_start,
+                .generation_site_in_entry = submission.site_in_entry,
+                .generation_source_start = if (submission.site_in_entry) 0 else generation_source_start,
             };
             return;
         }
@@ -1000,6 +1065,10 @@ const Generation = struct {
     source: *std.ArrayList(u8),
     submissions: *std.ArrayList(Submission),
     allocator: std.mem.Allocator,
+    /// Backing allocator for the compile_error message copy, which must
+    /// outlive the generation arena (freed on the error path before the
+    /// caller prints). Released via GeneratedDiagnostic.deinit.
+    backing: std.mem.Allocator,
     record_type: ?TypeId = null,
     destination_module: usize = 0,
     limits: CompileLimits,
@@ -1007,7 +1076,66 @@ const Generation = struct {
     loop_budget: *usize,
     metaprogram_start: usize = 0,
     generated_bytes: usize = 0,
+    /// Build-program → entry-source offset chunks for inline extraction,
+    /// used to remap generation sites into entry coordinates (F4).
+    site_chunks: []const SiteChunk = &.{},
+
+    const SiteChunk = struct { build_start: u32, entry_start: u32, len: u32 };
+
+    pub const RemappedSite = struct { span: Ast.Span, mapped: bool };
+
+    fn remapSite(self: *const Generation, span: Ast.Span) RemappedSite {
+        for (self.site_chunks) |chunk| {
+            if (span.start >= chunk.build_start and span.start < chunk.build_start + chunk.len) {
+                const delta = @as(i64, chunk.entry_start) - @as(i64, chunk.build_start);
+                return .{
+                    .span = .{
+                        .start = @intCast(@as(i64, span.start) + delta),
+                        .end = @intCast(@as(i64, span.end) + delta),
+                    },
+                    .mapped = true,
+                };
+            }
+        }
+        return .{ .span = span, .mapped = false };
+    }
 };
+
+/// Remap the primary span of a build-program diagnostic into entry
+/// coordinates when it falls inside an extracted chunk.
+fn remapDiagnostic(generation: *const Generation, diagnostic: interpreter.Diagnostic) struct { diagnostic: interpreter.Diagnostic, mapped: bool } {
+    switch (diagnostic) {
+        .syntax => |problem| {
+            const r = generation.remapSite(problem.span);
+            if (!r.mapped) return .{ .diagnostic = diagnostic, .mapped = false };
+            var copy = problem;
+            copy.span = r.span;
+            return .{ .diagnostic = .{ .syntax = copy }, .mapped = true };
+        },
+        .type_check => |problem| {
+            const r = generation.remapSite(problem.span);
+            if (!r.mapped) return .{ .diagnostic = diagnostic, .mapped = false };
+            var copy = problem;
+            copy.span = r.span;
+            return .{ .diagnostic = .{ .type_check = copy }, .mapped = true };
+        },
+        .resolution => |problem| {
+            const span = switch (problem) {
+                .unknown_name, .private_name, .unsupported_syntax => |s| s,
+                .duplicate_name => |dup| dup.repeated,
+            };
+            const r = generation.remapSite(span);
+            if (!r.mapped) return .{ .diagnostic = diagnostic, .mapped = false };
+            const moved: interpreter.Diagnostic = switch (problem) {
+                .unknown_name => .{ .resolution = .{ .unknown_name = r.span } },
+                .private_name => .{ .resolution = .{ .private_name = r.span } },
+                .unsupported_syntax => .{ .resolution = .{ .unsupported_syntax = r.span } },
+                .duplicate_name => |dup| .{ .resolution = .{ .duplicate_name = .{ .first = generation.remapSite(dup.first).span, .repeated = r.span } } },
+            };
+            return .{ .diagnostic = moved, .mapped = true };
+        },
+    }
+}
 
 const Services = struct {
     tables: metadata.Tables,
@@ -1088,15 +1216,17 @@ const Services = struct {
             const bytes = arguments[0].string;
             if (std.mem.indexOfScalar(u8, bytes, 0) != null) return error.InvalidHostCall;
             if (generation.submissions.items.len >= generation.limits.submissions) {
-                reportGenerationLimit(generation, .submissions, generation_site);
+                reportGenerationLimit(generation, .submissions, generation_site, false);
                 return error.GenerationLimitExceeded;
             }
             try reserveGeneratedBytes(generation, bytes.len, generation_site);
             const copy = try generation.allocator.dupeSentinel(u8, bytes, 0);
+            const mapped_site = generation.remapSite(generation_site);
             try generation.submissions.append(generation.allocator, .{
                 .record_type = generation.record_type,
                 .source = copy,
-                .generation_site = generation_site,
+                .generation_site = mapped_site.span,
+                .site_in_entry = mapped_site.mapped,
                 .module = generation.destination_module,
             });
             return .unit;
@@ -1106,18 +1236,21 @@ const Services = struct {
             const site = call_span orelse return error.InvalidHostCall;
             if (arguments[0] != .string) return error.InvalidHostCall;
             // The generation arena is freed on the error path before the
-            // caller prints this diagnostic, so the message lives in
-            // process-lifetime storage (compile-error path only).
-            const copy = try std.heap.page_allocator.dupe(u8, arguments[0].string);
+            // caller prints this diagnostic, so the message is owned by the
+            // diagnostic itself (backing allocator; freed by
+            // GeneratedDiagnostic.deinit after printing).
+            const copy = try generation.backing.dupe(u8, arguments[0].string);
+            const mapped = generation.remapSite(site);
             if (generation.diagnostic) |out| {
                 out.* = .{
                     .phase = .metaprogram,
                     .record_type = generation.record_type,
-                    .generation_site = site,
-                    .generation_source_start = generation.metaprogram_start,
+                    .generation_site = mapped.span,
+                    .generation_site_in_entry = mapped.mapped,
+                    .generation_source_start = if (mapped.mapped) 0 else generation.metaprogram_start,
                     .compile_error_message = copy,
                     .diagnostic = .{ .type_check = .{
-                        .span = site,
+                        .span = mapped.span,
                         .kind = .callback_execution,
                         .execution_error = error.CompileError,
                     } },
@@ -1270,17 +1403,22 @@ const Services = struct {
     }
 };
 
-fn reportGenerationLimit(generation: *Generation, limit: GenerationLimit, span: Ast.Span) void {
+fn reportGenerationLimit(generation: *Generation, limit: GenerationLimit, span: Ast.Span, span_in_entry: bool) void {
     const out = generation.diagnostic orelse return;
+    const mapped: Generation.RemappedSite = if (span_in_entry)
+        .{ .span = span, .mapped = true }
+    else
+        generation.remapSite(span);
     out.* = .{
         .phase = .metaprogram,
         .record_type = generation.record_type,
         .submission = if (generation.submissions.items.len == 0) null else generation.submissions.items.len - 1,
-        .generation_site = span,
-        .generation_source_start = generation.metaprogram_start,
+        .generation_site = mapped.span,
+        .generation_site_in_entry = mapped.mapped,
+        .generation_source_start = if (mapped.mapped) 0 else generation.metaprogram_start,
         .limit_exceeded = limit,
         .diagnostic = .{ .type_check = .{
-            .span = span,
+            .span = mapped.span,
             .kind = .callback_execution,
             .execution_error = error.GenerationLimitExceeded,
         } },
@@ -1291,7 +1429,7 @@ fn reserveGeneratedBytes(generation: *Generation, amount: usize, span: Ast.Span)
     if (amount > generation.limits.generated_bytes or
         generation.generated_bytes > generation.limits.generated_bytes - amount)
     {
-        reportGenerationLimit(generation, .generated_bytes, span);
+        reportGenerationLimit(generation, .generated_bytes, span, false);
         return error.GenerationLimitExceeded;
     }
     generation.generated_bytes += amount;
@@ -2232,6 +2370,51 @@ test "compile_error reports the handler message and generating site" {
     ));
     try std.testing.expectEqualStrings("no float serializers", diagnostic.?.compile_error_message.?);
     try std.testing.expect(diagnostic.?.generation_site != null);
+    diagnostic.?.deinit(std.testing.allocator);
+}
+
+test "inline generation sites map back to entry coordinates" {
+    const testing = std.testing;
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const main_source =
+        \\build :: () { compile_error("boom"); }
+        \\main :: () -> u64 { return 0; }
+    ;
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "main.ko", .data = main_source });
+    const path = try directory.dir.realPathFileAlloc(testing.io, "main.ko", allocator);
+    var load_failure: ?modules.Diagnostic = null;
+    const graph = try modules.load(testing.io, allocator, path, &load_failure);
+    var diagnostic: ?GeneratedDiagnostic = null;
+    try testing.expectError(error.CompileError, compileGraph(testing.allocator, .native, graph, "", .{}, &diagnostic));
+    defer diagnostic.?.deinit(testing.allocator);
+    try testing.expectEqualStrings("boom", diagnostic.?.compile_error_message.?);
+    try testing.expect(diagnostic.?.generation_site_in_entry);
+    const site = diagnostic.?.generation_site.?;
+    try testing.expect(site.start < main_source.len and site.end <= main_source.len);
+    try testing.expectEqual(@as(usize, 0), diagnostic.?.generation_source_start);
+}
+
+test "inline build check failures attribute to the entry file" {
+    const testing = std.testing;
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "main.ko", .data =
+        \\build :: () { x: u64 = "text"; }
+        \\main :: () -> u64 { return 0; }
+    });
+    const path = try directory.dir.realPathFileAlloc(testing.io, "main.ko", allocator);
+    var load_failure: ?modules.Diagnostic = null;
+    const graph = try modules.load(testing.io, allocator, path, &load_failure);
+    var diagnostic: ?GeneratedDiagnostic = null;
+    try testing.expectError(error.SemanticError, compileGraph(testing.allocator, .native, graph, "", .{}, &diagnostic));
+    try testing.expectEqual(@as(?usize, 0), diagnostic.?.file);
 }
 
 test "generated code cannot violate lifetime ownership rules" {
@@ -2270,6 +2453,77 @@ test "identical inputs compile deterministically" {
     try std.testing.expectEqual(first.descriptors.len, second.descriptors.len);
     try std.testing.expectEqual(first.tables.types.len, second.tables.types.len);
     try std.testing.expectEqual(first.program.forest.fileCount(), second.program.forest.fileCount());
+    // Generated source bytes must also be identical (not just counts):
+    // per-file paths and sources, including generated fragments.
+    for (0..first.program.forest.fileCount()) |file_index| {
+        const a_file = first.program.forest.source_files[file_index];
+        const b_file = second.program.forest.source_files[file_index];
+        try std.testing.expectEqualStrings(a_file.path, b_file.path);
+        const a_tree = first.program.forest.tree(.{ .file = @intCast(file_index), .index = 0 });
+        const b_tree = second.program.forest.tree(.{ .file = @intCast(file_index), .index = 0 });
+        try std.testing.expectEqualSlices(u8, a_tree.source, b_tree.source);
+    }
+    // Descriptor contents (names/sizes) must match, not just counts.
+    for (first.descriptors, second.descriptors) |a, b| {
+        try std.testing.expectEqual(a.size, b.size);
+        try std.testing.expectEqual(a.alignment, b.alignment);
+        try std.testing.expectEqual(a.fields.len, b.fields.len);
+    }
+}
+
+test "named type ids are stable across generation waves" {
+    // Ids are assigned by declaration order over an append-only graph, so
+    // a named record's id captured in wave 1 (here via emit_field's
+    // accumulated `field_size(id, 0)` term) still denotes it in the final
+    // program even though wave 1 also adds another record. Computed
+    // record ids are NOT stable this way (they shift when the named
+    // count grows) — see COMPTIME.md lifecycle semantics.
+    var image = try compile(
+        std.testing.allocator,
+        "Seed :: struct { v: u64 }",
+        \\build :: () { emit_source("Extra :: struct { a: u8 }"); }
+        \\type_decl_checked :: (id: u64, count: u64) {
+        \\    if type_name(id) == "Seed" { emit_field(id, 0); }
+        \\}
+    ,
+        \\main :: () -> u64 {
+        \\    if find_type("Seed") |sid| {
+        \\        return generated_field_bytes() * 100 + sid;
+        \\    }
+        \\    return 0;
+        \\}
+    ,
+    );
+    defer image.deinit();
+    // field_size(Seed, 0) == 8 and Seed's id is 11 (first record).
+    try std.testing.expectEqual(Value{ .integer = 811 }, try image.run());
+}
+
+test "build closure ignores names mentioned only in strings" {
+    // A runtime-only declaration whose annotation mentions an imported
+    // type must not be extracted merely because a handler's emitted string
+    // mentions its name (the old text scan did exactly that).
+    const testing = std.testing;
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "model.ko", .data =
+        \\Item :: struct { v: u64 }
+    });
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "main.ko", .data =
+        \\import model;
+        \\runtime_only :: (item: model.Item) -> u64 { return item.v; }
+        \\type_decl_checked :: (id: u64, count: u64) { emit_source("note :: \"runtime_only is runtime code\";"); }
+        \\main :: () -> u64 { return runtime_only(model.Item { v: 42 }) + model.note.len * 0; }
+    });
+    const path = try directory.dir.realPathFileAlloc(testing.io, "main.ko", allocator);
+    var load_failure: ?modules.Diagnostic = null;
+    const graph = try modules.load(testing.io, allocator, path, &load_failure);
+    var image = try compileGraph(testing.allocator, .native, graph, "", .{}, null);
+    defer image.deinit();
+    try testing.expectEqual(Value{ .integer = 42 }, try image.run());
 }
 
 test "comptime declarations in the metaprogram source dispatch after build" {

@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
             var gen_failure: ?ko.reflection.GeneratedDiagnostic = null;
             image = ko.reflection.compileGraph(init.gpa, .native, loaded, "", .{}, &gen_failure) catch |err| {
                 if (gen_failure) |problem| {
-                    printInlineFailure(problem, loaded, path.?);
+                    printInlineFailure(problem, loaded, path.?, init.gpa);
                     return std.process.exit(1);
                 }
                 return err;
@@ -173,7 +173,8 @@ fn entryDeclaresInlineBuild(graph: ko.modules.SourceGraph) bool {
     return false;
 }
 
-fn printInlineFailure(problem: ko.reflection.GeneratedDiagnostic, graph: ko.modules.SourceGraph, entry_path: []const u8) void {
+fn printInlineFailure(problem: ko.reflection.GeneratedDiagnostic, graph: ko.modules.SourceGraph, entry_path: []const u8, allocator: std.mem.Allocator) void {
+    defer if (problem.compile_error_message) |message| allocator.free(message);
     if (problem.file) |index| {
         const file = graph.source_files[index];
         printFileDiagnostic(file.path, graph.source[file.source.start..file.source.end], problem);
@@ -362,22 +363,29 @@ fn runBuild(
         ko.reflection.compileGraph(init.gpa, .native, loaded, metaprogram, .{}, &failure)
     else
         ko.reflection.compileWithDiagnostic(init.gpa, .native, declarations, metaprogram, runtime, &failure)) catch |err| {
-        if (failure) |problem| {
+        if (failure) |*problem| {
             if (problem.file) |index| {
                 const loaded = graph.?;
                 const file = loaded.source_files[index];
-                printFileDiagnostic(file.path, loaded.source[file.source.start..file.source.end], problem);
+                printFileDiagnostic(file.path, loaded.source[file.source.start..file.source.end], problem.*);
+            } else if (problem.generation_site_in_entry) {
+                if (problem.generation_site) |span| {
+                    const loaded = graph.?;
+                    const entry = loaded.source_files[0];
+                    std.debug.print("{s}: ", .{paths[0]});
+                    printLocation(loaded.source[entry.source.start..entry.source.end], span, 0, "generated here");
+                }
             } else switch (problem.phase) {
-                .declarations => printFileDiagnostic(paths[0], declarations, problem),
+                .declarations => printFileDiagnostic(paths[0], declarations, problem.*),
                 .metaprogram => {
                     if (problem.compile_error_message != null) {
                         if (problem.generation_site) |span| {
                             std.debug.print("{s}: ", .{build_path});
                             printLocation(metaprogram, span, problem.generation_source_start, "compile_error");
                         }
-                    } else printFileDiagnostic(build_path, metaprogram, problem);
+                    } else printFileDiagnostic(build_path, metaprogram, problem.*);
                 },
-                .runtime => printFileDiagnostic(paths[paths.len - 1], runtime, problem),
+                .runtime => printFileDiagnostic(paths[paths.len - 1], runtime, problem.*),
                 .generated => {
                     if (problem.submission) |index| std.debug.print("Generated fragment {d}\n", .{index + 1});
                     printDiagnosticAt("", problem.diagnostic, problem.source_start);
@@ -389,6 +397,7 @@ fn runBuild(
             }
             if (problem.limit_exceeded) |limit| std.debug.print("Compilation limit exceeded: {s}\n", .{@tagName(limit)});
             if (problem.compile_error_message) |message| std.debug.print("compile error: {s}\n", .{message});
+            problem.deinit(init.gpa);
             return std.process.exit(1);
         }
         return err;

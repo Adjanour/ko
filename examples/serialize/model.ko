@@ -21,6 +21,7 @@ Person :: struct {
     favorite: Color,
     active: bool,
     debt: i64,
+    gpa: f64,
 }
 
 Node :: struct { value: u64, next: ?*Node }

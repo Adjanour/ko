@@ -1270,7 +1270,10 @@ const FuncGen = struct {
                         try self.rex(true, .rax, .r8);
                         try self.bs(&.{ 0xc1, 0xf8, 63 }); // sar r8, 63
                         try self.regReg(if (is_add) 0x01 else 0x29, .rax, .rcx);
-                        try self.regReg(if (is_add) 0x13 else 0x1b, .rdx, .r8); // adc/sbb rdx, r8
+                        // 0x11/0x19 are the r/m-destination forms (ADC/SBB
+                        // r/m64, r64): regReg puts dst in r/m, src in reg.
+                        // 0x13/0x1b would update r8 instead of rdx.
+                        try self.regReg(if (is_add) 0x11 else 0x19, .rdx, .r8); // adc/sbb rdx, r8
                     } else {
                         try self.xorZero(.rdx);
                         try self.regReg(if (is_add) 0x01 else 0x29, .rax, .rcx);
@@ -2864,13 +2867,19 @@ fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
 
 fn genReflName(emitter: *const Emitter, names: u32, data: u32, field: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     // The hidden result pointer takes rdi, so id and field index arrive in rsi and rdx.
     try emitTranslateId(&gen, .rsi);
-    try gen.movRegReg(.rcx, .rax);
     if (field) {
+        try emitValidateKind(&gen, @backingInt(metadata.Kind.record), trap_label);
+        try emitValidateBelowCount(&gen, .rdx, refl_counts_off, trap_label);
+        try gen.movRegReg(.rcx, .r10);
         try gen.leaRodata(.rax, refl_starts_off);
         try loadIdx8(&gen);
         try gen.regReg(0x01, .rax, .rdx);
+        try gen.movRegReg(.rcx, .rax);
+    } else {
         try gen.movRegReg(.rcx, .rax);
     }
     try gen.scaleReg(.rcx, 16);
@@ -2883,7 +2892,7 @@ fn genReflName(emitter: *const Emitter, names: u32, data: u32, field: bool) Emit
     try gen.storeBaseDisp(.rdi, 0, .rax);
     try gen.storeBaseDisp(.rdi, 8, .rdx);
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
@@ -2899,11 +2908,36 @@ fn genReflArrayLoad(emitter: *const Emitter, rodata_off: u32) EmitError!FuncCode
     return gen.code;
 }
 
+/// Park the translated seq (in rax) in r10 and trap unless kinds[seq] is
+/// `kind` — mirrors the interpreter's kind checks (InvalidHostCall).
+fn emitValidateKind(gen: *FuncGen, kind: u64, trap_label: u32) EmitError!void {
+    try gen.movRegReg(.r10, .rax);
+    try gen.movRegReg(.rcx, .r10);
+    try gen.leaRodata(.rax, refl_kinds_off);
+    try loadIdx8(gen);
+    try gen.movRegImm(.rcx, kind);
+    try gen.cmpReg(.rax, .rcx);
+    try gen.jccPatch(0x5, .label, trap_label); // jne trap
+}
+
+/// Trap unless `reg` < table8[r10] (counts of the validated type in r10).
+fn emitValidateBelowCount(gen: *FuncGen, reg: Reg, table: u32, trap_label: u32) EmitError!void {
+    try gen.movRegReg(.rcx, .r10);
+    try gen.leaRodata(.rax, table);
+    try loadIdx8(gen);
+    try gen.cmpReg(reg, .rax);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap
+}
+
 fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     // seq(id) -> starts[seq] + idx(rsi); load table entry.
     try emitTranslateId(&gen, .rdi);
-    try gen.movRegReg(.rcx, .rax);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.record), trap_label);
+    try emitValidateBelowCount(&gen, .rsi, refl_counts_off, trap_label);
+    try gen.movRegReg(.rcx, .r10);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen);
     try gen.regReg(0x01, .rax, .rsi);
@@ -2911,7 +2945,21 @@ fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     // mov rax, [rcx+rax*8]: 48 8B 04 C1
     try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc1 });
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
+    return gen.code;
+}
+
+fn genReflFieldCount(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
+    try emitTranslateId(&gen, .rdi);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.record), trap_label);
+    try gen.movRegReg(.rcx, .r10);
+    try gen.leaRodata(.rax, refl_counts_off);
+    try loadIdx8(&gen);
+    try gen.b(0xc3);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
@@ -3127,12 +3175,22 @@ fn genReflEnumType(emitter: *const Emitter) EmitError!FuncCode {
 /// variant identity comes from (id=v0 rdi, variant rsi, index rdx).
 fn genReflVariantFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     try emitTranslateId(&gen, .rdi);
-    try gen.movRegReg(.rcx, .rax);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.enumeration), trap_label);
+    try emitValidateBelowCount(&gen, .rsi, refl_counts_off, trap_label);
+    try gen.movRegReg(.rcx, .r10);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen); // rax = members.start (first variant seq)
-    try gen.regReg(0x01, .rax, .rsi); // + variant
-    try gen.movRegReg(.rcx, .rax);
+    try gen.regReg(0x01, .rax, .rsi); // + variant (seq of the variant)
+    try gen.movRegReg(.r11, .rax);
+    try gen.movRegReg(.rcx, .r11);
+    try gen.leaRodata(.rax, refl_var_counts_off);
+    try loadIdx8(&gen); // rax = variant field count
+    try gen.cmpReg(.rdx, .rax);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap (index bound)
+    try gen.movRegReg(.rcx, .r11);
     try gen.leaRodata(.rax, refl_var_starts_off);
     try loadIdx8(&gen); // rax = variant fields.start
     try gen.regReg(0x01, .rax, .rdx); // + index
@@ -3140,14 +3198,18 @@ fn genReflVariantFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCo
     try gen.leaRodata(.rax, table);
     try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc8 }); // mov rax, [rax+rcx*8]
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
 fn genReflVariantFieldCount(emitter: *const Emitter) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     try emitTranslateId(&gen, .rdi);
-    try gen.movRegReg(.rcx, .rax);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.enumeration), trap_label);
+    try emitValidateBelowCount(&gen, .rsi, refl_counts_off, trap_label);
+    try gen.movRegReg(.rcx, .r10);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen);
     try gen.regReg(0x01, .rax, .rsi);
@@ -3155,15 +3217,19 @@ fn genReflVariantFieldCount(emitter: *const Emitter) EmitError!FuncCode {
     try gen.leaRodata(.rax, refl_var_counts_off);
     try loadIdx8(&gen);
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
 fn genReflVariantName(emitter: *const Emitter) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     // sret=rdi, id=rsi, variant=rdx. Header from refl_var_names entry.
     try emitTranslateId(&gen, .rsi);
-    try gen.movRegReg(.rcx, .rax);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.enumeration), trap_label);
+    try emitValidateBelowCount(&gen, .rdx, refl_counts_off, trap_label);
+    try gen.movRegReg(.rcx, .r10);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen);
     try gen.regReg(0x01, .rax, .rdx);
@@ -3177,7 +3243,7 @@ fn genReflVariantName(emitter: *const Emitter) EmitError!FuncCode {
     try gen.storeBaseDisp(.rdi, 0, .rcx);
     try gen.storeBaseDisp(.rdi, 8, .rdx);
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
@@ -3287,15 +3353,25 @@ fn genReflKindPredicate(emitter: *const Emitter, kinds: []const u64) EmitError!F
 /// integer arg is rdx... sret=rdi shifts: id=rsi, variant=rdx, index=rcx).
 fn genReflVariantFieldName(emitter: *const Emitter, field_names: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
     // seq(id) -> starts[seq] + variant -> var_starts[var] + index -> field entry.
     // Park the index (rcx) in r8 first: translation clobbers rcx.
     try gen.movRegReg(.r8, .rcx);
     try emitTranslateId(&gen, .rsi);
-    try gen.movRegReg(.rcx, .rax);
+    try emitValidateKind(&gen, @backingInt(metadata.Kind.enumeration), trap_label);
+    try emitValidateBelowCount(&gen, .rdx, refl_counts_off, trap_label);
+    try gen.movRegReg(.rcx, .r10);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen); // first variant seq (in rax)
     try gen.regReg(0x01, .rax, .rdx); // + variant
-    try gen.movRegReg(.rcx, .rax);
+    try gen.movRegReg(.r11, .rax);
+    try gen.movRegReg(.rcx, .r11);
+    try gen.leaRodata(.rax, refl_var_counts_off);
+    try loadIdx8(&gen); // rax = variant field count
+    try gen.cmpReg(.r8, .rax);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap (index bound)
+    try gen.movRegReg(.rcx, .r11);
     try gen.leaRodata(.rax, refl_var_starts_off);
     try loadIdx8(&gen); // first field index (in rax)
     try gen.regReg(0x01, .rax, .r8); // + index
@@ -3309,7 +3385,7 @@ fn genReflVariantFieldName(emitter: *const Emitter, field_names: u32) EmitError!
     try gen.storeBaseDisp(.rdi, 0, .rcx);
     try gen.storeBaseDisp(.rdi, 8, .rdx);
     try gen.b(0xc3);
-    try resolveLabelPatches(&gen);
+    try emitTrapInvalidBlock(&gen, trap_label);
     return gen.code;
 }
 
@@ -3880,7 +3956,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_find_type_index != null) try funcs.append(allocator, try genReflFindType(&emitter));
     if (emitter.refl_type_name_index != null) try funcs.append(allocator, try genReflName(&emitter, refl_names_off, refl_names_data_off, false));
     if (emitter.refl_type_size_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_sizes_off));
-    if (emitter.refl_field_count_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_counts_off));
+    if (emitter.refl_field_count_index != null) try funcs.append(allocator, try genReflFieldCount(&emitter));
     if (emitter.refl_field_offset_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, refl_fields_off));
     if (emitter.refl_field_size_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, field_sizes));
     if (emitter.refl_field_name_index != null) try funcs.append(allocator, try genReflName(&emitter, field_names, field_data, true));
@@ -4356,9 +4432,9 @@ test "generated JSON serializers run interpreted and natively" {
     const files: @import("runtime.zig").Files = .{ .io = io, .allocator = aa, .out = &capture.writer };
     var run_arena = std.heap.ArenaAllocator.init(allocator);
     defer run_arena.deinit();
-    try std.testing.expectEqual(interpreter.Value{ .integer = 217 }, try image.runInArenaWithHost(&.{}, files.host(), &run_arena));
+    try std.testing.expectEqual(interpreter.Value{ .integer = 227 }, try image.runInArenaWithHost(&.{}, files.host(), &run_arena));
     try std.testing.expectEqualStrings(
-        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42}\n" ++
+        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42,\"gpa\":3.5}\n" ++
             "{\"value\":3,\"next\":{\"value\":2,\"next\":{\"value\":1,\"next\":null}}}\n",
         capture.written(),
     );
@@ -4374,9 +4450,9 @@ test "generated JSON serializers run interpreted and natively" {
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
     try std.testing.expectEqualStrings(
-        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42}\n" ++
+        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42,\"gpa\":3.5}\n" ++
             "{\"value\":3,\"next\":{\"value\":2,\"next\":{\"value\":1,\"next\":null}}}\n" ++
-            "217\n",
+            "227\n",
         outcome.stdout,
     );
 }
@@ -4796,8 +4872,11 @@ test "x86 emission defines the semantic type predicates natively" {
 }
 
 test "signed add and subtract of negative values do not trap" {
+    const allocator = std.testing.allocator;
     // Regression: the 128-bit add/sub path zero-extended operands, so any
     // negative signed result failed the range check as a false overflow.
+    // A second bug used the reg-destination ADC/SBB opcodes (0x13/0x1b),
+    // updating r8 instead of the rdx high half.
     try expectX86(std.testing.allocator,
         \\main :: () -> u64 {
         \\    a: i64 = -42;
@@ -4809,6 +4888,73 @@ test "signed add and subtract of negative values do not trap" {
         \\f :: (x: i64) -> i64 { return x - 100; }
         \\main :: () -> u64 { return u64(-f(-42)); }
     , null, "142\n");
+    // Operand-order boundary cases: the high halves of both operands
+    // differ in sign, so a reversed adc/sbb (updating r8 instead of rdx)
+    // cannot hide behind the first operand's sign-extension.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    p: i64 = 7;
+        \\    n: i64 = -42;
+        \\    total: u64 = 0;
+        \\    total += u64(-(p + n)) * 1000;
+        \\    total += u64(-n - p) * 100;
+        \\    total += u64(-(n + p)) * 10;
+        \\    total += u64(p - n - 14);
+        \\    return total;
+        \\}
+    , null, "38885\n");
+    // Boundary traps must still fire.
+    {
+        const object = try emitSourceObject(allocator, "main :: () -> u64 { m: i64 = 9223372036854775807; return u64(m + 1); }");
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("overflow", outcome.stderr);
+    }
+    {
+        const object = try emitSourceObject(allocator, "main :: () -> u64 { m: i64 = -9223372036854775807 - 1; return u64(m - 1); }");
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("overflow", outcome.stderr);
+    }
+}
+
+test "native reflection validates kinds and indices" {
+    const allocator = std.testing.allocator;
+    // Out-of-range variant index must trap "invalid host call" (the
+    // interpreter returns InvalidHostCall), not read unrelated tables.
+    const bad_variant =
+        \\extern find_type :: (name: string) -> ?u64;
+        \\extern variant_field_name :: (id: u64, variant: u64, index: u64) -> string;
+        \\Color :: enum { Red, Pair(first: u64, second: u64) }
+        \\main :: () -> u64 { if find_type("Color") |cid| { s := variant_field_name(cid, 9, 0); return s.len; } return 0; }
+    ;
+    const object = try emitSourceObject(allocator, bad_variant);
+    defer allocator.free(object);
+    const outcome = try linkAndRun(allocator, object, null);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(!outcome.exited_cleanly);
+    try std.testing.expectEqualStrings("invalid host call", outcome.stderr);
+    // Field index out of range on a record must trap the same way.
+    const bad_field =
+        \\extern find_type :: (name: string) -> ?u64;
+        \\extern field_type :: (id: u64, index: u64) -> u64;
+        \\Item :: struct { v: u64 }
+        \\main :: () -> u64 { if find_type("Item") |iid| { return field_type(iid, 7); } return 0; }
+    ;
+    const object2 = try emitSourceObject(allocator, bad_field);
+    defer allocator.free(object2);
+    const outcome2 = try linkAndRun(allocator, object2, null);
+    defer allocator.free(outcome2.stdout);
+    defer allocator.free(outcome2.stderr);
+    try std.testing.expect(!outcome2.exited_cleanly);
+    try std.testing.expectEqualStrings("invalid host call", outcome2.stderr);
 }
 
 test "match statements whose arms all return lower at block end" {

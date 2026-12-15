@@ -34,7 +34,9 @@ module.exports = grammar({
     field: $ => seq(repeat($.directive), $.identifier, ':', $.type),
     enum_type: $ => seq('enum', repeat($.directive), '{', list($.variant), '}'),
     block: $ => seq('{', repeat(choice($.declaration, $.statement)), '}'),
-    statement: $ => choice($.local, $.block, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
+    // Note: bare blocks are not statements in Kō (the real parser rejects
+    // them); $.block appears only as a body. Kept in sync with parser.zig.
+    statement: $ => choice($.local, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
 
     while_statement: $ => seq('while', $.expression, optional(seq('|', $.identifier, '|')), $.block),
     for_statement: $ => seq('for', $.identifier, repeat(seq(',', $.identifier)), 'in', $.expression, $.block),

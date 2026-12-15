@@ -243,6 +243,11 @@ The pipeline is a fixed-point process with deterministic order:
   enums; submissions apply in emission order. The build program has no
   host IO (its only services are reflection lookups and `emit_*`), so
   generation is a pure function of the checked program and target layout.
+- **ID stability.** Named-type ids are stable across waves (the graph is
+  append-only; ids follow declaration order). Computed-record ids are
+  *not* stable across waves — they are offset by the current named count,
+  which grows when later waves add named types — so handlers must not
+  cache computed ids across waves. See `docs/DESIGN_DECISIONS.md` D2.
 - **Diagnostics point at the generating code**: fragment index and offset
   within the fragment, plus the `emit_source` call site (`generated here`).
 

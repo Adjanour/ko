@@ -86,15 +86,14 @@ metaprogramming is not an escape hatch from the safety guarantees.
   message from a handler. Added `compile_error(message)` (Zig's
   `@compileError` analogue): diagnostic carries the message and the
   generating site; error path only.
-- **F3 (expressible but awkward / grammar divergence).** Bare blocks are
-  in the Tree-sitter grammar but rejected by the real parser. Generated
-  code scopes temporaries with `if true { ... }` + depth suffixes. Open
-  decision: teach the parser bare blocks, or fix the grammar.
-- **F4 (compiler bug, open).** Inline-extraction generation sites are
-  misattributed: offsets into the extracted build-program text are
-  rebased by a single constant, so `generated here` lines for inline
-  handlers point at wrong source lines (separate `build.ko` offsets are
-  exact). Needs per-declaration offset mapping in extraction.
+- **F3 (grammar divergence, resolved by aligning grammar to parser).**
+  Bare blocks were in the Tree-sitter grammar but rejected by the real
+  parser. Grammar now matches the parser (DESIGN_DECISIONS D4); generated
+  code scopes temporaries with `if true { ... }` + depth suffixes.
+- **F4 (compiler bug, fixed).** Inline-extraction generation sites were
+  misattributed (single-constant rebasing). Fixed with per-declaration
+  offset chunks remapped to entry coordinates (DESIGN_DECISIONS D5);
+  inline build-check errors now report exact entry `file:line:col`.
 - **F5 (by design).** `&param` is rejected: parameters are immutable
   locals-by-copy. Copy-to-local then address (`e := expr; &e`) is the
   established idiom (cf. `std.mem`). No change.
@@ -117,13 +116,17 @@ metaprogramming is not an escape hatch from the safety guarantees.
 - **F10 (compiler bugs, fixed).** Match-tail IR lowering (previous
   experiment) and x86 signed add/sub range checks (this one). Both found
   by generated code exercising paths handwritten examples hadn't.
-- **F11 (stdlib gap, open).** `std.strings` has `parse_f64` but no float
-  formatting, so serializers must reject float fields. A `format_f64`
-  (shortest-roundtrip) in std is the natural fix.
-- **F12 (fundamentally difficult, measured).** String-building codegen
-  is verbose: the serialize handlers are roughly 3× the size of the
-  generated code and need depth-tracked temporaries. Quotation/AST
-  construction remains postponed until more experiments accumulate.
+- **F11 (stdlib gap, fixed).** `std.strings` gained `append_f64`
+  (shortest-roundtrip precision search; DESIGN_DECISIONS D7);
+  serializers now support float fields. Known limits there.
+- **F12 (mixed; split per review, see DESIGN_DECISIONS D8).** Deciding
+  what code to generate is fundamentally difficult; identifier collisions
+  (depth-suffixed temporaries), string escaping, and repetitive syntax
+  assembly are representational/tooling friction (the serialize handlers
+  are roughly 3× the size of the generated code); diagnostic provenance
+  was a compiler-engineering problem, fixed via chunk remapping (D5).
+  Quotation/AST construction remains postponed until further experiments
+  show the awkwardness is the bottleneck.
 
 ## Metrics (this machine, direct-backend builds incl. `zig cc` link)
 

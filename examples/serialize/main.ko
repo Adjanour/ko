@@ -8,10 +8,10 @@
 //   ko run examples/serialize/main.ko
 //   ko build --native-x86=serialize examples/serialize/main.ko
 //
-// Supported field types: bool, integers, string, nested records/enums,
-// optionals, slices, arrays, single pointers. Floats and fallibles are
-// rejected at compile time via compile_error (std.strings has no float
-// formatting; see docs/EXPERIMENTS.md).
+// Supported field types: bool, integers, floats (via std.strings
+// append_f64), string, nested records/enums, optionals, slices, arrays,
+// single pointers. Fallibles are rejected at compile time via
+// compile_error (see docs/EXPERIMENTS.md).
 import model;
 import std.io;
 import std.strings;
@@ -30,6 +30,7 @@ main :: () -> u64 {
         favorite: .Pair(5, 7),
         active: true,
         debt: -42,
+        gpa: 3.5,
     };
     b := strings.init();
     model.Person_to_json(person, &b);
@@ -151,11 +152,9 @@ h_deep_expr :: (expr: Builder, suffix: string) -> Builder {
 // `if true { ... }` block because bare blocks are not statements in Kō.
 h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
     if is_float_type(ty) {
-        m := h_init();
-        h_write_string(&m, "serialize: floating-point type ");
-        h_write_string(&m, type_name(ty));
-        h_write_string(&m, " is not supported (no float formatting in std.strings)");
-        compile_error(bytes_to_string(m.buffer[0..m.len]));
+        h_write_string(b, "strings.append_f64(b, f64(");
+        h_write_expr(b, expr);
+        h_write_string(b, "));");
         return;
     }
     if is_bool_type(ty) {
