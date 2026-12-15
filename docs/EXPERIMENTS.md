@@ -1,0 +1,139 @@
+# Metaprogramming experiments and friction log
+
+Three experiments run against the existing metaprogramming primitives, in
+order, adding language/compiler features only where an experiment proved
+necessity. Each friction entry is classified:
+
+- **Fundamentally difficult** — inherent to the problem.
+- **Missing primitive** — the compiler lacks a necessary capability.
+- **Expressible but awkward** — the capability exists; using it is painful.
+
+## Experiment 1: automatic serialization (`examples/serialize`)
+
+A `type_decl_checked`/`enum_decl_checked` handler pair generates a
+`<Type>_to_json` procedure per record/enum, into the type's own module,
+using only reflection lookups + `emit_source`. Runtime code calls the
+generated procedures; no runtime reflection is involved in the output.
+
+| Case | Result |
+| --- | --- |
+| Primitive fields (bool/int/string) | Works. Needed semantic predicates (F1) and a `compile_error` for floats (F2, F11). |
+| Nested records | Works (`Address` inside `Person`) via `type_name` + naming convention. |
+| Optional fields | Works via `is_optional_type` + `wrapped_payload_type` (new predicates, F1). |
+| Arrays and slices | Works via `is_slice_type`/`is_array_type` + `slice_element`/`array_element` (array_element was missing, F1). Depth-suffixed temporaries because bare blocks aren't statements (F3). |
+| Enums with payloads | Works; needed `variant_field_name` (was missing, F1). Externally-tagged JSON: `{"Pair":{"first":5,...}}`. |
+| Recursive types through pointers | Works (`Node.next: ?*Node`); construction must live in arena storage — `&local` chains are (correctly) rejected by the lifetime checker (F7). |
+| Unsupported types (float, fallible) | Rejected at compile time with a precise message via the new `compile_error` host procedure (F2). |
+| Cross-module records | Entry→model works (generated procs land in `model`, called as `model.Person_to_json`). A *field* whose record lives in a third module cannot be called unqualified — no qualified-name introspection exists (F6/F8; example keeps field types in one module). |
+
+Verified identical output (JSON + return 217) on the AST interpreter, LLVM
+native, and direct x86. Guest tests in `main.ko`; x86 test in
+`src/x86_backend.zig`.
+
+### Bugs this experiment found
+
+- **x86 signed add/sub of negative values trapped as false overflow**
+  (zero-extended operands in the 128-bit range check). Fixed with proper
+  sign-extension; regression test `signed add and subtract of negative
+  values do not trap`. Classification: compiler bug, found only because a
+  generated serializer exercised `i64` arithmetic the corpus hadn't.
+- (Previous experiment, enum-to-string, similarly found the match-tail
+  IR lowering bug — see HANDOFF.)
+
+## Experiment 2: generic hash map (`examples/hashmap`)
+
+Spike result: the aspirational `HashMapOf(string, u64)` computed type
+cannot be built today — there is no `slice_type(T)` (or pointer/array)
+type constructor for `record_type_of`, and computed records receive no
+checked-type event, so no handler could specialize procedures for them
+(F9, missing primitives). The written-struct route works: a handler
+keyed on `StringU64Map` generates `string_u64_map_init/get/insert`
+(association list, linear search, exact-fit growth — hashing deferred).
+Generated code obeys the normal ownership pattern (`*Map` copy-out/
+write-back, arena-backed slices). Verified interpreted + native (24).
+
+Next step if pursued: `slice_type`/`pointer_type` constructors and a
+checked-type event for computed records — both are compiler features the
+experiment now justifies, to be designed deliberately rather than rushed.
+
+## Experiment 3: adversarial metaprogramming
+
+Existing test suite coverage (in `src/reflection.zig`) plus additions:
+
+| Attack | Outcome | Where |
+| --- | --- | --- |
+| Handler generates a type that triggers itself | Bounded by `generation_waves`; `GenerationLimitExceeded` at the generating site | "compile limits stop generation when another wave is required" |
+| Handler generates a type whose handler generates more | Bounded likewise; duplicate-name submissions identified by record + submission index | "generated records receive checked-declaration messages in later waves", "a duplicate emitted in a later wave…" |
+| Two emitters submit the same declaration | Duplicate diagnostic (build vs handler) | new: "build and handler emitting the same declaration conflict" |
+| Generated source has a type error | Fragment index + offset + `generated here` site | "graph build diagnostics keep the generated offset and emission site" |
+| Generated procedure violates ownership | Rejected by the normal lifetime checker (`local_reference_escape`) | new: "generated code cannot violate lifetime ownership rules" |
+| Metaprogram allocates/loops excessively | Shared loop budget + byte/submission limits, all as attributed diagnostics | limit tests (1518–1605) |
+| Unsupported type in handler | Clean `compile_error(message)` at the call site | new: "compile_error reports…" |
+| Identical input compiled twice | Deterministic: same result, descriptor/table sizes, file count | new: "identical inputs compile deterministically" |
+| Querying an unfinished layout | `layout_dependency_cycle` | "a field type function cannot query its own unfinished record layout" |
+
+Generated code is checked by exactly the same rules as handwritten code —
+metaprogramming is not an escape hatch from the safety guarantees.
+
+## Friction log
+
+- **F1 (missing primitive, fixed).** Handlers needed kind questions the
+  host couldn't answer semantically: bool/string/record/enum/optional/
+  slice/array/pointer kinds, signedness, `array_element`,
+  `variant_field_name`. Added as host procedures (interpreter + native
+  x86; LLVM undefined by design, as with all runtime lookups).
+- **F2 (missing primitive, fixed).** No way to fail compilation with a
+  message from a handler. Added `compile_error(message)` (Zig's
+  `@compileError` analogue): diagnostic carries the message and the
+  generating site; error path only.
+- **F3 (expressible but awkward / grammar divergence).** Bare blocks are
+  in the Tree-sitter grammar but rejected by the real parser. Generated
+  code scopes temporaries with `if true { ... }` + depth suffixes. Open
+  decision: teach the parser bare blocks, or fix the grammar.
+- **F4 (compiler bug, open).** Inline-extraction generation sites are
+  misattributed: offsets into the extracted build-program text are
+  rebased by a single constant, so `generated here` lines for inline
+  handlers point at wrong source lines (separate `build.ko` offsets are
+  exact). Needs per-declaration offset mapping in extraction.
+- **F5 (by design).** `&param` is rejected: parameters are immutable
+  locals-by-copy. Copy-to-local then address (`e := expr; &e`) is the
+  established idiom (cf. `std.mem`). No change.
+- **F6 (missing primitive, open).** Handlers fire for stdlib types too,
+  and fragments land in the std module where user aliases (`strings.`)
+  don't exist. No `type_module` introspection to filter by module;
+  example skips `"Builder"` by name. Candidate: `type_module(id)`.
+- **F7 (by design, with a gap).** Lifetime rules reject `&local` stored
+  into other locals and slices of local arrays stored into records;
+  arena storage (`fill_slice`) is the sanctioned pattern. Gap: field
+  assignment through a slice index (`nodes[0].next = ...`) is not an
+  assignment target — whole-element assignment is the workaround.
+- **F8 (missing primitive, open).** No qualified type names: a handler
+  cannot name `geo.Address_to_json` from another module. Candidate:
+  `type_qualified_name(id)` relative to the destination module's imports.
+- **F9 (missing primitive, open).** No `slice_type`/`pointer_type`/
+  `array_type` constructors, and computed records get no declaration
+  event — generic `HashMapOf(K, V)`-style specialization is impossible
+  today; written struct + naming convention is the route.
+- **F10 (compiler bugs, fixed).** Match-tail IR lowering (previous
+  experiment) and x86 signed add/sub range checks (this one). Both found
+  by generated code exercising paths handwritten examples hadn't.
+- **F11 (stdlib gap, open).** `std.strings` has `parse_f64` but no float
+  formatting, so serializers must reject float fields. A `format_f64`
+  (shortest-roundtrip) in std is the natural fix.
+- **F12 (fundamentally difficult, measured).** String-building codegen
+  is verbose: the serialize handlers are roughly 3× the size of the
+  generated code and need depth-tracked temporaries. Quotation/AST
+  construction remains postponed until more experiments accumulate.
+
+## Metrics (this machine, direct-backend builds incl. `zig cc` link)
+
+| Experiment | Compile+link wall time | Peak child RSS* | Native binary | Generated source |
+| --- | --- | --- | --- | --- |
+| serialize | 0.20 s | 45.8 MiB | 26,608 B | ~2.1 KB (4 procs) |
+| hashmap spike | 0.06 s | 45.8 MiB | 13,544 B | ~0.65 KB (3 procs) |
+| inline_meta (baseline) | 0.11 s | 45.8 MiB | 11,696 B | ~0.5 KB |
+
+\* Peak RSS is the compiler process high-water mark (max over children);
+the floor is dominated by compiler startup, so per-experiment deltas are
+inside the noise at this scale. Compile-time loop budget (10M) was never
+approached by these experiments.

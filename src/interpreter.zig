@@ -27,6 +27,7 @@ pub const RunError = std.mem.Allocator.Error || error{
     PointerAccessUnavailable,
     InvalidHostCall,
     GenerationLimitExceeded,
+    CompileError,
     ExternalUnavailable,
     RuntimeOnlyExternal,
     AggregateResultRequiresArena,

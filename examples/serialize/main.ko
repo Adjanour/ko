@@ -1,0 +1,322 @@
+// Automatic JSON serialization, generated at compile time.
+//
+// The handlers at the bottom of this file inspect every record/enum in
+// the program via reflection and generate a `<Type>_to_json` procedure
+// per type (in the type's own module). Runtime code just calls them —
+// no runtime reflection is involved in the generated serializers.
+//
+//   ko run examples/serialize/main.ko
+//   ko build --native-x86=serialize examples/serialize/main.ko
+//
+// Supported field types: bool, integers, string, nested records/enums,
+// optionals, slices, arrays, single pointers. Floats and fallibles are
+// rejected at compile time via compile_error (std.strings has no float
+// formatting; see docs/EXPERIMENTS.md).
+import model;
+import std.io;
+import std.strings;
+
+main :: () -> u64 {
+    tags: []string = fill_slice(2, "");
+    tags[0] = "math";
+    tags[1] = "code";
+    person := model.Person {
+        name: "Ada \"A\" Lovelace",
+        age: 36,
+        address: model.Address { city: "Accra", country: "Ghana" },
+        email: "ada@example.com",
+        tags: tags[0..2],
+        scores: [1, 2, 3],
+        favorite: .Pair(5, 7),
+        active: true,
+        debt: -42,
+    };
+    b := strings.init();
+    model.Person_to_json(person, &b);
+    text := strings.to_string(b);
+    io.print_line(text);
+
+    // Recursive chains live in arena storage (fill_slice): storing &local
+    // into another local would escape activation storage, which the
+    // lifetime checker rightly rejects.
+    nodes: []model.Node = fill_slice(3, model.Node { value: 0, next: none });
+    nodes[2] = model.Node { value: 1, next: none };
+    nodes[1] = model.Node { value: 2, next: &nodes[2] };
+    nodes[0] = model.Node { value: 3, next: &nodes[1] };
+    chained := strings.init();
+    model.Node_to_json(nodes[0], &chained);
+    io.print_line(strings.to_string(chained));
+
+    return text.len;
+}
+
+test serializes_nested_record :: () -> bool {
+    b := strings.init();
+    model.Address_to_json(model.Address { city: "Accra", country: "Ghana" }, &b);
+    return strings.to_string(b) == "{\"city\":\"Accra\",\"country\":\"Ghana\"}";
+}
+
+test serializes_enums_and_optionals :: () -> bool {
+    b := strings.init();
+    model.Color_to_json(.Pair(5, 7), &b);
+    if strings.to_string(b) != "{\"Pair\":{\"first\":5,\"second\":7}}" {
+        return false;
+    }
+    c := strings.init();
+    model.Color_to_json(.Red, &c);
+    return strings.to_string(c) == "\"Red\"";
+}
+
+// --- everything below runs at compile time --------------------------------
+
+Builder :: struct { buffer: []u8, len: u64 }
+
+h_init :: () -> Builder {
+    return Builder { buffer: fill_slice(0, 0), len: 0 };
+}
+
+h_grow :: (b: *Builder, extra: u64) -> void {
+    state := b.*;
+    needed := state.len + extra;
+    if needed <= state.buffer.len {
+        return;
+    }
+    new_capacity: u64 = 16;
+    if state.buffer.len > new_capacity {
+        new_capacity = state.buffer.len;
+    }
+    while new_capacity < needed {
+        new_capacity *= 2;
+    }
+    grown: []u8 = fill_slice(new_capacity, 0);
+    for i in 0..state.len {
+        grown[i] = state.buffer[i];
+    }
+    state.buffer = grown;
+    b.* = state;
+}
+
+h_write_byte :: (b: *Builder, byte: u8) -> void {
+    h_grow(b, 1);
+    state := b.*;
+    state.buffer[state.len] = byte;
+    state.len += 1;
+    b.* = state;
+}
+
+h_write_string :: (b: *Builder, text: string) -> void {
+    h_grow(b, text.len);
+    state := b.*;
+    for i in 0..text.len {
+        state.buffer[state.len + i] = text[i];
+    }
+    state.len += text.len;
+    b.* = state;
+}
+
+h_write_expr :: (b: *Builder, expr: Builder) -> void {
+    h_write_string(b, bytes_to_string(expr.buffer[0..expr.len]));
+}
+
+h_append_u64 :: (b: *Builder, value: u64) -> void {
+    digits: []u8 = fill_slice(20, 0);
+    pos: u64 = 20;
+    remaining := value;
+    if remaining == 0 {
+        h_write_byte(b, '0');
+        return;
+    }
+    while remaining > 0 {
+        pos -= 1;
+        digits[pos] = u8(remaining % 10 + '0');
+        remaining /= 10;
+    }
+    for i in pos..20 {
+        h_write_byte(b, digits[i]);
+    }
+}
+
+h_deep_expr :: (expr: Builder, suffix: string) -> Builder {
+    // Parameters are immutable in Kō, so &param is not available: copy to
+    // a local first (the copy-out/write-back idiom, as in std.mem).
+    e := expr;
+    h_write_string(&e, suffix);
+    return e;
+}
+
+// Emit the generated statement that serializes the value expression
+// `expr` (already rendered into its own builder) assuming type `ty`.
+// `depth` suffixes generated temporaries (v0/item1/first_2, ...) so nested
+// containers don't collide; each container emission is scoped by an
+// `if true { ... }` block because bare blocks are not statements in Kō.
+h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
+    if is_float_type(ty) {
+        m := h_init();
+        h_write_string(&m, "serialize: floating-point type ");
+        h_write_string(&m, type_name(ty));
+        h_write_string(&m, " is not supported (no float formatting in std.strings)");
+        compile_error(bytes_to_string(m.buffer[0..m.len]));
+        return;
+    }
+    if is_bool_type(ty) {
+        h_write_string(b, "if ");
+        h_write_expr(b, expr);
+        h_write_string(b, " { strings.write_string(b, \"true\"); } else { strings.write_string(b, \"false\"); }");
+        return;
+    }
+    if is_string_type(ty) {
+        h_write_string(b, "append_json_string(b, ");
+        h_write_expr(b, expr);
+        h_write_string(b, ");");
+        return;
+    }
+    if is_signed_integer_type(ty) {
+        h_write_string(b, "append_json_i64(b, i64(");
+        h_write_expr(b, expr);
+        h_write_string(b, "));");
+        return;
+    }
+    if is_unsigned_integer_type(ty) {
+        h_write_string(b, "append_json_u64(b, u64(");
+        h_write_expr(b, expr);
+        h_write_string(b, "));");
+        return;
+    }
+    if is_record_type(ty) || is_enum_type(ty) {
+        h_write_string(b, type_name(ty));
+        h_write_string(b, "_to_json(");
+        h_write_expr(b, expr);
+        h_write_string(b, ", b);");
+        return;
+    }
+    if is_optional_type(ty) {
+        h_write_string(b, "if ");
+        h_write_expr(b, expr);
+        h_write_string(b, " |v");
+        h_append_u64(b, depth);
+        h_write_string(b, "| { ");
+        inner := h_init();
+        h_write_string(&inner, "v");
+        h_append_u64(&inner, depth);
+        h_write_value(b, wrapped_payload_type(ty), inner, depth + 1);
+        h_write_string(b, " } else { strings.write_string(b, \"null\"); }");
+        return;
+    }
+    if is_slice_type(ty) || is_array_type(ty) {
+        element_ty: u64 = 0;
+        if is_slice_type(ty) {
+            element_ty = slice_element(ty);
+        }
+        if is_array_type(ty) {
+            element_ty = array_element(ty);
+        }
+        h_write_string(b, "if true { strings.write_string(b, \"[\"); first_");
+        h_append_u64(b, depth);
+        h_write_string(b, " := true; for item");
+        h_append_u64(b, depth);
+        h_write_string(b, " in ");
+        h_write_expr(b, expr);
+        h_write_string(b, " { if !first_");
+        h_append_u64(b, depth);
+        h_write_string(b, " { strings.write_string(b, \",\"); } first_");
+        h_append_u64(b, depth);
+        h_write_string(b, " = false; ");
+        inner := h_init();
+        h_write_string(&inner, "item");
+        h_append_u64(&inner, depth);
+        h_write_value(b, element_ty, inner, depth + 1);
+        h_write_string(b, " } strings.write_string(b, \"]\"); }");
+        return;
+    }
+    if is_pointer_type(ty) {
+        h_write_value(b, pointer_pointee(ty), h_deep_expr(expr, ".*"), depth);
+        return;
+    }
+    m := h_init();
+    h_write_string(&m, "serialize: unsupported field type id ");
+    h_append_u64(&m, ty);
+    h_write_string(&m, " (name: ");
+    h_write_string(&m, type_name(ty));
+    h_write_string(&m, ")");
+    compile_error(bytes_to_string(m.buffer[0..m.len]));
+}
+
+type_decl_checked :: (id: u64, count: u64) {
+    name := type_name(id);
+    if name.len == 0 {
+        return;
+    }
+    // Handlers fire for stdlib types too (std.strings.Builder): a fragment
+    // generated into that module cannot use the `strings.` alias. There is
+    // no type_module introspection to filter by module, so skip by name
+    // (see docs/EXPERIMENTS.md, friction F6).
+    if name == "Builder" {
+        return;
+    }
+    b := h_init();
+    h_write_string(&b, name);
+    h_write_string(&b, "_to_json :: (value: ");
+    h_write_string(&b, name);
+    h_write_string(&b, ", b: *strings.Builder) -> void { strings.write_string(b, \"{\");");
+    for i in 0..count {
+        if i > 0 {
+            h_write_string(&b, "strings.write_string(b, \",\");");
+        }
+        h_write_string(&b, "strings.write_string(b, \"\\\"");
+        h_write_string(&b, field_name(id, i));
+        h_write_string(&b, "\\\":\");");
+        expr := h_init();
+        h_write_string(&expr, "value.");
+        h_write_string(&expr, field_name(id, i));
+        h_write_value(&b, field_type(id, i), expr, 0);
+    }
+    h_write_string(&b, "strings.write_string(b, \"}\"); }");
+    emit_source(bytes_to_string(b.buffer[0..b.len]));
+}
+
+enum_decl_checked :: (id: u64, count: u64) {
+    name := type_name(id);
+    if name.len == 0 {
+        return;
+    }
+    b := h_init();
+    h_write_string(&b, name);
+    h_write_string(&b, "_to_json :: (value: ");
+    h_write_string(&b, name);
+    h_write_string(&b, ", b: *strings.Builder) -> void { match value {");
+    for v in 0..count {
+        fields := variant_field_count(id, v);
+        h_write_string(&b, ".");
+        h_write_string(&b, variant_name(id, v));
+        if fields == 0 {
+            h_write_string(&b, " => { strings.write_string(b, \"\\\"");
+            h_write_string(&b, variant_name(id, v));
+            h_write_string(&b, "\\\"\"); },");
+            continue;
+        }
+        h_write_string(&b, "(");
+        for f in 0..fields {
+            if f > 0 {
+                h_write_string(&b, ", ");
+            }
+            h_write_string(&b, variant_field_name(id, v, f));
+        }
+        h_write_string(&b, ") => { strings.write_string(b, \"{\\\"");
+        h_write_string(&b, variant_name(id, v));
+        h_write_string(&b, "\\\":{\");");
+        for f in 0..fields {
+            if f > 0 {
+                h_write_string(&b, "strings.write_string(b, \",\");");
+            }
+            h_write_string(&b, "strings.write_string(b, \"\\\"");
+            h_write_string(&b, variant_field_name(id, v, f));
+            h_write_string(&b, "\\\":\");");
+            expr := h_init();
+            h_write_string(&expr, variant_field_name(id, v, f));
+            h_write_value(&b, variant_field_type(id, v, f), expr, 0);
+        }
+        h_write_string(&b, "strings.write_string(b, \"}}\"); },");
+    }
+    h_write_string(&b, "} }");
+    emit_source(bytes_to_string(b.buffer[0..b.len]));
+}

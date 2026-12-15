@@ -179,7 +179,8 @@ fn printInlineFailure(problem: ko.reflection.GeneratedDiagnostic, graph: ko.modu
         printFileDiagnostic(file.path, graph.source[file.source.start..file.source.end], problem);
     } else {
         if (problem.submission) |index| std.debug.print("Generated fragment {d}\n", .{index + 1});
-        printDiagnosticAt("", problem.diagnostic, problem.source_start);
+        if (problem.compile_error_message == null)
+            printDiagnosticAt("", problem.diagnostic, problem.source_start);
         if (problem.generation_site) |span| {
             const entry = graph.source_files[0];
             std.debug.print("{s}: ", .{entry_path});
@@ -187,6 +188,7 @@ fn printInlineFailure(problem: ko.reflection.GeneratedDiagnostic, graph: ko.modu
         }
     }
     if (problem.limit_exceeded) |limit| std.debug.print("Compilation limit exceeded: {s}\n", .{@tagName(limit)});
+    if (problem.compile_error_message) |message| std.debug.print("compile error: {s}\n", .{message});
 }
 
 fn validateEntryArguments(program: *const ko.interpreter.Program, count: usize) void {
@@ -367,7 +369,14 @@ fn runBuild(
                 printFileDiagnostic(file.path, loaded.source[file.source.start..file.source.end], problem);
             } else switch (problem.phase) {
                 .declarations => printFileDiagnostic(paths[0], declarations, problem),
-                .metaprogram => printFileDiagnostic(build_path, metaprogram, problem),
+                .metaprogram => {
+                    if (problem.compile_error_message != null) {
+                        if (problem.generation_site) |span| {
+                            std.debug.print("{s}: ", .{build_path});
+                            printLocation(metaprogram, span, problem.generation_source_start, "compile_error");
+                        }
+                    } else printFileDiagnostic(build_path, metaprogram, problem);
+                },
                 .runtime => printFileDiagnostic(paths[paths.len - 1], runtime, problem),
                 .generated => {
                     if (problem.submission) |index| std.debug.print("Generated fragment {d}\n", .{index + 1});
@@ -379,6 +388,7 @@ fn runBuild(
                 },
             }
             if (problem.limit_exceeded) |limit| std.debug.print("Compilation limit exceeded: {s}\n", .{@tagName(limit)});
+            if (problem.compile_error_message) |message| std.debug.print("compile error: {s}\n", .{message});
             return std.process.exit(1);
         }
         return err;

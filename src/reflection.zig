@@ -91,6 +91,9 @@ pub const GeneratedDiagnostic = struct {
     generation_site: ?Ast.Span = null,
     generation_source_start: usize = 0,
     limit_exceeded: ?GenerationLimit = null,
+    /// Set when a handler invoked `compile_error(message)`: the message is
+    /// the diagnostic, attributed to the generating site.
+    compile_error_message: ?[]const u8 = null,
     /// Index into the original file graph for diagnostics in handwritten source.
     file: ?usize = null,
 };
@@ -933,6 +936,19 @@ const host_signatures =
     \\failure_payload_type :: (id: u64) -> ?u64 {}
     \\is_integer_type :: (id: u64) -> bool {}
     \\is_float_type :: (id: u64) -> bool {}
+    \\is_bool_type :: (id: u64) -> bool {}
+    \\is_string_type :: (id: u64) -> bool {}
+    \\is_record_type :: (id: u64) -> bool {}
+    \\is_enum_type :: (id: u64) -> bool {}
+    \\is_optional_type :: (id: u64) -> bool {}
+    \\is_slice_type :: (id: u64) -> bool {}
+    \\is_array_type :: (id: u64) -> bool {}
+    \\is_signed_integer_type :: (id: u64) -> bool {}
+    \\is_unsigned_integer_type :: (id: u64) -> bool {}
+    \\is_pointer_type :: (id: u64) -> bool {}
+    \\array_element :: (id: u64) -> u64 {}
+    \\variant_field_name :: (id: u64, variant: u64, index: u64) -> string {}
+    \\compile_error :: (message: string) -> void {}
     \\field_name :: (id: u64, index: u64) -> string {}
     \\variant_name :: (id: u64, variant: u64) -> string {}
 ;
@@ -963,6 +979,19 @@ const reflection_externals = [_][]const u8{
     "failure_payload_type",
     "is_integer_type",
     "is_float_type",
+    "is_bool_type",
+    "is_string_type",
+    "is_record_type",
+    "is_enum_type",
+    "is_optional_type",
+    "is_slice_type",
+    "is_array_type",
+    "is_signed_integer_type",
+    "is_unsigned_integer_type",
+    "is_pointer_type",
+    "array_element",
+    "variant_field_name",
+    "compile_error",
     "field_name",
     "variant_name",
 };
@@ -1019,6 +1048,19 @@ const Services = struct {
             failure_payload_type,
             is_integer_type,
             is_float_type,
+            is_bool_type,
+            is_string_type,
+            is_record_type,
+            is_enum_type,
+            is_optional_type,
+            is_slice_type,
+            is_array_type,
+            is_signed_integer_type,
+            is_unsigned_integer_type,
+            is_pointer_type,
+            array_element,
+            variant_field_name,
+            compile_error,
             field_name,
             variant_name,
         }, name) orelse {
@@ -1027,10 +1069,10 @@ const Services = struct {
         };
         const argument_count: usize = switch (operation) {
             .find_type => 1,
-            .wrapped_payload_type, .wrapped_payload_offset, .type_tag, .failure_payload_type, .is_integer_type, .is_float_type => 1,
+            .wrapped_payload_type, .wrapped_payload_offset, .type_tag, .failure_payload_type, .is_integer_type, .is_float_type, .is_bool_type, .is_string_type, .is_record_type, .is_enum_type, .is_optional_type, .is_slice_type, .is_array_type, .is_signed_integer_type, .is_unsigned_integer_type, .is_pointer_type, .array_element, .compile_error => 1,
             .record_type => 0,
             .field_count, .pointer_pointee, .slice_element, .emit_source, .enum_type, .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .type_name, .type_size, .type_alignment => 1,
-            .variant_field_offset, .variant_field_type => 3,
+            .variant_field_offset, .variant_field_type, .variant_field_name => 3,
             else => 2,
         };
         if (arguments.len != argument_count) return error.InvalidHostCall;
@@ -1059,6 +1101,30 @@ const Services = struct {
             });
             return .unit;
         }
+        if (operation == .compile_error) {
+            const generation = self.generation orelse return null;
+            const site = call_span orelse return error.InvalidHostCall;
+            if (arguments[0] != .string) return error.InvalidHostCall;
+            // The generation arena is freed on the error path before the
+            // caller prints this diagnostic, so the message lives in
+            // process-lifetime storage (compile-error path only).
+            const copy = try std.heap.page_allocator.dupe(u8, arguments[0].string);
+            if (generation.diagnostic) |out| {
+                out.* = .{
+                    .phase = .metaprogram,
+                    .record_type = generation.record_type,
+                    .generation_site = site,
+                    .generation_source_start = generation.metaprogram_start,
+                    .compile_error_message = copy,
+                    .diagnostic = .{ .type_check = .{
+                        .span = site,
+                        .kind = .callback_execution,
+                        .execution_error = error.CompileError,
+                    } },
+                };
+            }
+            return error.CompileError;
+        }
         if (operation == .record_type) {
             if (self.tables.record_count == 0) return error.InvalidHostCall;
             return .{ .integer = @backingInt(TypeId.record) };
@@ -1067,6 +1133,32 @@ const Services = struct {
         const id = std.math.cast(usize, arguments[0].integer) orelse return error.InvalidHostCall;
         const raw = std.math.cast(u32, id) orelse return error.InvalidHostCall;
         switch (operation) {
+            .is_signed_integer_type, .is_unsigned_integer_type => {
+                const valid = raw <= @backingInt(TypeId.f64) or self.tables.lookup(@fromBackingInt(raw)) != null;
+                if (!valid) return error.InvalidHostCall;
+                const result = if (operation == .is_signed_integer_type)
+                    raw >= @backingInt(TypeId.i8) and raw <= @backingInt(TypeId.i64)
+                else
+                    raw >= @backingInt(TypeId.u8) and raw <= @backingInt(TypeId.u64);
+                return .{ .boolean = result };
+            },
+            .is_bool_type, .is_string_type, .is_record_type, .is_enum_type, .is_optional_type, .is_slice_type, .is_array_type, .is_pointer_type => {
+                const ty: TypeId = @fromBackingInt(raw);
+                const descriptor = self.tables.lookup(ty);
+                if (descriptor == null and raw > @backingInt(TypeId.f64)) return error.InvalidHostCall;
+                const result = switch (operation) {
+                    .is_bool_type => ty == .boolean,
+                    .is_string_type => ty == .string,
+                    .is_record_type => descriptor != null and descriptor.?.kind == .record,
+                    .is_enum_type => descriptor != null and descriptor.?.kind == .enumeration,
+                    .is_optional_type => descriptor != null and descriptor.?.kind == .optional,
+                    .is_slice_type => descriptor != null and descriptor.?.kind == .slice,
+                    .is_array_type => descriptor != null and descriptor.?.kind == .array,
+                    .is_pointer_type => descriptor != null and (descriptor.?.kind == .single_pointer or descriptor.?.kind == .many_pointer),
+                    else => unreachable,
+                };
+                return .{ .boolean = result };
+            },
             .is_integer_type, .is_float_type => {
                 // Semantic kind predicates over host TypeIds, so handlers
                 // never compare against backing-value magic numbers.
@@ -1119,12 +1211,17 @@ const Services = struct {
             if (slice.kind != .slice) return error.InvalidHostCall;
             return .{ .integer = @backingInt(slice.related_type) };
         }
+        if (operation == .array_element) {
+            const array = self.tables.lookup(@fromBackingInt(raw)) orelse return error.InvalidHostCall;
+            if (array.kind != .array) return error.InvalidHostCall;
+            return .{ .integer = @backingInt(array.related_type) };
+        }
         if (operation == .enum_type) {
             if (id >= self.tables.enum_count) return error.InvalidHostCall;
             return .{ .integer = @backingInt(records.enumId(id)) };
         }
         switch (operation) {
-            .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .variant_field_count, .variant_field_offset, .variant_field_type, .variant_name => {
+            .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .variant_field_count, .variant_field_offset, .variant_field_type, .variant_name, .variant_field_name => {
                 const descriptor = self.tables.lookup(@fromBackingInt(raw)) orelse return error.InvalidHostCall;
                 if (descriptor.kind != .enumeration) return error.InvalidHostCall;
                 switch (operation) {
@@ -1142,6 +1239,7 @@ const Services = struct {
                 if (operation == .variant_field_count) return .{ .integer = fields.len };
                 const index = std.math.cast(usize, arguments[2].integer) orelse return error.InvalidHostCall;
                 if (index >= fields.len) return error.InvalidHostCall;
+                if (operation == .variant_field_name) return .{ .string = fields[index].name.items(u8, self.tables.names) };
                 return .{ .integer = if (operation == .variant_field_offset) fields[index].offset else @backingInt(fields[index].type_id) };
             },
             else => {},
@@ -2119,6 +2217,59 @@ test "pipeline extraction includes only the build closure" {
     var image = try compileGraph(testing.allocator, .native, graph, "", .{}, null);
     defer image.deinit();
     try testing.expectEqual(Value{ .integer = 42 }, try image.run());
+}
+
+test "compile_error reports the handler message and generating site" {
+    var diagnostic: ?GeneratedDiagnostic = null;
+    try std.testing.expectError(error.CompileError, compileWithDiagnostic(
+        std.testing.allocator,
+        .native,
+        "Seed :: struct { v: f64 }",
+        \\type_decl_checked :: (id: u64, count: u64) { compile_error("no float serializers"); }
+    ,
+        "main :: () -> u64 { return 0; }",
+        &diagnostic,
+    ));
+    try std.testing.expectEqualStrings("no float serializers", diagnostic.?.compile_error_message.?);
+    try std.testing.expect(diagnostic.?.generation_site != null);
+}
+
+test "generated code cannot violate lifetime ownership rules" {
+    try std.testing.expectError(error.SemanticError, compile(
+        std.testing.allocator,
+        "Seed :: struct { v: u64 }",
+        \\build :: () { emit_source("leak :: () -> *u64 { x: u64 = 1; return &x; }"); }
+    ,
+        "main :: () -> u64 { return 0; }",
+    ));
+}
+
+test "build and handler emitting the same declaration conflict" {
+    try std.testing.expectError(error.SemanticError, compile(
+        std.testing.allocator,
+        "Seed :: struct { v: u64 }",
+        \\build :: () { emit_source("dup :: () -> u64 { return 1; }"); }
+        \\type_decl_checked :: (id: u64, count: u64) { emit_source("dup :: () -> u64 { return 2; }"); }
+    ,
+        "main :: () -> u64 { return dup(); }",
+    ));
+}
+
+test "identical inputs compile deterministically" {
+    const record_source = "Seed :: struct { v: u64 }";
+    const metaprogram =
+        \\type_decl_checked :: (id: u64, count: u64) {
+        \\    if type_name(id) == "Seed" { emit_source("answer :: () -> u64 { return 42; }"); }
+        \\}
+    ;
+    var first = try compile(std.testing.allocator, record_source, metaprogram, "main :: () -> u64 { return answer(); }");
+    defer first.deinit();
+    var second = try compile(std.testing.allocator, record_source, metaprogram, "main :: () -> u64 { return answer(); }");
+    defer second.deinit();
+    try std.testing.expectEqual(try first.run(), try second.run());
+    try std.testing.expectEqual(first.descriptors.len, second.descriptors.len);
+    try std.testing.expectEqual(first.tables.types.len, second.tables.types.len);
+    try std.testing.expectEqual(first.program.forest.fileCount(), second.program.forest.fileCount());
 }
 
 test "comptime declarations in the metaprogram source dispatch after build" {

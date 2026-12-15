@@ -1,0 +1,58 @@
+// Experiment 2 spike (docs/EXPERIMENTS.md): a type-specialized map built
+// from a written struct plus handler-generated procedures.
+//
+// `HashMapOf(string, u64)` as a computed type cannot work today: there is
+// no slice_type(T) constructor for record_type_of, and computed records
+// receive no checked-type event, so no handler could specialize methods
+// for them. The written-struct route works: type_decl_checked sees
+// StringU64Map and generates its init/insert/get procedures next to it.
+//
+// The map is an association list with linear search (exact-fit slice
+// growth): enough to prove specialization and generation; hashing and a
+// generic instantiation mechanism are the documented blockers.
+
+StringU64Map :: struct { keys: []string, vals: []u64 }
+
+main :: () -> u64 {
+    m := string_u64_map_init();
+    string_u64_map_insert(&m, "Accra", 42);
+    string_u64_map_insert(&m, "Tarkwa", 24);
+    string_u64_map_insert(&m, "Accra", 43);
+    if string_u64_map_get(m, "Accra") |v| {
+        if v != 43 { return 0; }
+    } else {
+        return 0;
+    }
+    if string_u64_map_get(m, "Kumasi") |ignored| {
+        return 0;
+    }
+    if string_u64_map_get(m, "Tarkwa") |v| {
+        return v;
+    }
+    return 0;
+}
+
+test insert_replaces_and_get_misses :: () -> bool {
+    m := string_u64_map_init();
+    string_u64_map_insert(&m, "a", 1);
+    string_u64_map_insert(&m, "b", 2);
+    string_u64_map_insert(&m, "a", 3);
+    if string_u64_map_get(m, "a") |v| {
+        if v != 3 { return false; }
+    } else {
+        return false;
+    }
+    if string_u64_map_get(m, "zzz") |ignored| {
+        return false;
+    }
+    return m.keys.len == 2 && m.vals.len == 2;
+}
+
+// --- everything below runs at compile time --------------------------------
+
+type_decl_checked :: (id: u64, count: u64) {
+    if type_name(id) != "StringU64Map" {
+        return;
+    }
+    emit_source("string_u64_map_init :: () -> StringU64Map { return StringU64Map { keys: fill_slice(0, \"\"), vals: fill_slice(0, 0) }; }\nstring_u64_map_get :: (m: StringU64Map, key: string) -> ?u64 { for i in 0..m.keys.len { if m.keys[i] == key { return m.vals[i]; } } return none; }\nstring_u64_map_insert :: (m: *StringU64Map, key: string, value: u64) -> void { state := m.*; for i in 0..state.keys.len { if state.keys[i] == key { state.vals[i] = value; m.* = state; return; } } keys: []string = fill_slice(state.keys.len + 1, \"\"); vals: []u64 = fill_slice(state.vals.len + 1, 0); for i in 0..state.keys.len { keys[i] = state.keys[i]; vals[i] = state.vals[i]; } keys[state.keys.len] = key; vals[state.vals.len] = value; state.keys = keys; state.vals = vals; m.* = state; }");
+}

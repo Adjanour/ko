@@ -270,7 +270,10 @@ services — during build dispatch):
 | `wrapped_payload_type(id)`, `wrapped_payload_offset(id)` | `u64` |
 | `type_tag(id)` | `?u64` tag type id, `none` if untagged |
 | `failure_payload_type(id)` | `?u64` (`string` for fallibles) |
-| `is_integer_type(id)`, `is_float_type(id)` | `bool` semantic kind predicates |
+| `is_integer_type(id)`, `is_float_type(id)`, `is_signed_integer_type(id)`, `is_unsigned_integer_type(id)` | `bool` numeric kind predicates |
+| `is_bool_type(id)`, `is_string_type(id)`, `is_record_type(id)`, `is_enum_type(id)`, `is_optional_type(id)`, `is_slice_type(id)`, `is_array_type(id)`, `is_pointer_type(id)` | `bool` kind predicates |
+| `array_element(id)` | element TypeId of an array type |
+| `variant_field_name(id, v, i)` | `string` payload field name |
 
 Ids are host `TypeId` backing values: primitives and records are sequential,
 enums/pointers/slices/arrays/wrappers live in their category ranges
@@ -289,6 +292,9 @@ the interpreter and direct backend today.
 - `emit_source(source)` — submit module-scope declarations.
 - `emit_field(id, index)` — appends a `+ field_size(id, index)` term to the
   synthetic `generated_field_bytes` procedure the pipeline accumulates.
+- `compile_error(message)` — fails compilation with `message`, attributed
+  to the calling site (the `@compileError` analogue, for rejecting
+  unsupported types/shapes in handlers).
 
 Ordinary constant evaluation **cannot** submit declarations: calling
 `emit_source` from a named-constant initializer is an error (there is a

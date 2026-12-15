@@ -216,6 +216,18 @@ const Emitter = struct {
     refl_failure_payload_type_index: ?usize = null,
     refl_is_integer_index: ?usize = null,
     refl_is_float_index: ?usize = null,
+    refl_is_bool_index: ?usize = null,
+    refl_is_string_index: ?usize = null,
+    refl_is_record_index: ?usize = null,
+    refl_is_enum_index: ?usize = null,
+    refl_is_optional_index: ?usize = null,
+    refl_is_slice_index: ?usize = null,
+    refl_is_array_index: ?usize = null,
+    refl_array_element_index: ?usize = null,
+    refl_variant_field_name_index: ?usize = null,
+    refl_is_signed_index: ?usize = null,
+    refl_is_unsigned_index: ?usize = null,
+    refl_is_pointer_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -287,6 +299,18 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "failure_payload_type")) return self.refl_failure_payload_type_index;
         if (std.mem.eql(u8, name, "is_integer_type")) return self.refl_is_integer_index;
         if (std.mem.eql(u8, name, "is_float_type")) return self.refl_is_float_index;
+        if (std.mem.eql(u8, name, "is_bool_type")) return self.refl_is_bool_index;
+        if (std.mem.eql(u8, name, "is_string_type")) return self.refl_is_string_index;
+        if (std.mem.eql(u8, name, "is_record_type")) return self.refl_is_record_index;
+        if (std.mem.eql(u8, name, "is_enum_type")) return self.refl_is_enum_index;
+        if (std.mem.eql(u8, name, "is_optional_type")) return self.refl_is_optional_index;
+        if (std.mem.eql(u8, name, "is_slice_type")) return self.refl_is_slice_index;
+        if (std.mem.eql(u8, name, "is_array_type")) return self.refl_is_array_index;
+        if (std.mem.eql(u8, name, "array_element")) return self.refl_array_element_index;
+        if (std.mem.eql(u8, name, "variant_field_name")) return self.refl_variant_field_name_index;
+        if (std.mem.eql(u8, name, "is_signed_integer_type")) return self.refl_is_signed_index;
+        if (std.mem.eql(u8, name, "is_unsigned_integer_type")) return self.refl_is_unsigned_index;
+        if (std.mem.eql(u8, name, "is_pointer_type")) return self.refl_is_pointer_index;
         return null;
     }
 
@@ -1232,16 +1256,27 @@ const FuncGen = struct {
                 const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
                 try self.loadValue(.rax, operands[0]);
                 try self.loadValue(.rcx, operands[1]);
-                if (instruction.operation == .add) {
-                    try self.xorZero(.rdx);
-                    try self.regReg(0x01, .rax, .rcx);
-                    try self.rex(true, .rax, .rdx);
-                    try self.bs(&.{ 0x83, 0xd2, 0x00 }); // adc rdx, 0
-                } else if (instruction.operation == .sub) {
-                    try self.xorZero(.rdx);
-                    try self.regReg(0x29, .rax, .rcx);
-                    try self.rex(true, .rax, .rdx);
-                    try self.bs(&.{ 0x83, 0xda, 0x00 }); // sbb rdx, 0
+                if (instruction.operation == .add or instruction.operation == .sub) {
+                    const is_add = instruction.operation == .add;
+                    if (info.signed) {
+                        // 128-bit sign-extended arithmetic: high halves are
+                        // the operand signs combined with carry/borrow.
+                        // (Zero-extending here made every negative result
+                        // fail the range check as a false overflow.)
+                        try self.movRegReg(.rdx, .rax);
+                        try self.rex(true, .rax, .rdx);
+                        try self.bs(&.{ 0xc1, 0xfa, 63 }); // sar rdx, 63
+                        try self.movRegReg(.r8, .rcx);
+                        try self.rex(true, .rax, .r8);
+                        try self.bs(&.{ 0xc1, 0xf8, 63 }); // sar r8, 63
+                        try self.regReg(if (is_add) 0x01 else 0x29, .rax, .rcx);
+                        try self.regReg(if (is_add) 0x13 else 0x1b, .rdx, .r8); // adc/sbb rdx, r8
+                    } else {
+                        try self.xorZero(.rdx);
+                        try self.regReg(if (is_add) 0x01 else 0x29, .rax, .rcx);
+                        try self.rex(true, .rax, .rdx);
+                        try self.bs(&.{ 0x83, if (is_add) @as(u8, 0xd2) else 0xda, 0x00 }); // adc/sbb rdx, 0
+                    }
                 } else {
                     try self.rex(true, .rax, .rcx);
                     try self.bs(&.{ 0xf7, if (info.signed) 0xe9 else 0xe1 }); // imul rcx / mul rcx (modrm: reg5=/5 imul, reg4=/4 mul, rm=rcx: e9/e1)
@@ -2647,6 +2682,18 @@ const ReflectionOp = enum {
     failure_payload_type,
     is_integer_type,
     is_float_type,
+    is_bool_type,
+    is_string_type,
+    is_record_type,
+    is_enum_type,
+    is_optional_type,
+    is_slice_type,
+    is_array_type,
+    array_element,
+    variant_field_name,
+    is_signed_integer_type,
+    is_unsigned_integer_type,
+    is_pointer_type,
 };
 
 fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
@@ -3211,6 +3258,61 @@ fn genReflPredicate(emitter: *const Emitter, lo: u64, hi: u64) EmitError!FuncCod
     return gen.code;
 }
 
+/// Kind predicates over the descriptor kind table (record/enum/optional/
+/// slice/array/pointer): translate (validates), load kind, compare against
+/// any of `kinds`. Returns 1/0.
+fn genReflKindPredicate(emitter: *const Emitter, kinds: []const u64) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const true_label = gen.next_label;
+    gen.next_label += 1;
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_kinds_off);
+    try loadIdx8(&gen);
+    for (kinds) |kind| {
+        try gen.movRegImm(.rcx, kind);
+        try gen.cmpReg(.rax, .rcx);
+        try gen.jccPatch(0x4, .label, true_label); // je
+    }
+    try gen.xorZero(.rax);
+    try gen.b(0xc3);
+    try gen.code.labels.put(emitter.allocator, true_label, gen.pos());
+    try gen.movRegImm(.rax, 1);
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
+/// variant_field_name over sret: id=rsi, variant=rdx, index=rcx (SysV third
+/// integer arg is rdx... sret=rdi shifts: id=rsi, variant=rdx, index=rcx).
+fn genReflVariantFieldName(emitter: *const Emitter, field_names: u32) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    // seq(id) -> starts[seq] + variant -> var_starts[var] + index -> field entry.
+    // Park the index (rcx) in r8 first: translation clobbers rcx.
+    try gen.movRegReg(.r8, .rcx);
+    try emitTranslateId(&gen, .rsi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_starts_off);
+    try loadIdx8(&gen); // first variant seq (in rax)
+    try gen.regReg(0x01, .rax, .rdx); // + variant
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_var_starts_off);
+    try loadIdx8(&gen); // first field index (in rax)
+    try gen.regReg(0x01, .rax, .r8); // + index
+    try gen.scaleReg(.rax, 16);
+    try gen.leaRodata(.rcx, field_names);
+    try gen.regReg(0x01, .rcx, .rax);
+    try gen.loadBaseDisp(.rdx, .rcx, 8); // len
+    try gen.loadBaseDisp(.rax, .rcx, 0); // off
+    try gen.leaRodata(.rcx, refl_blob_off);
+    try gen.regReg(0x01, .rcx, .rax);
+    try gen.storeBaseDisp(.rdi, 0, .rcx);
+    try gen.storeBaseDisp(.rdi, 8, .rdx);
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
 fn genPrint(emitter: *const Emitter, signed: bool, newline: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     const loop_label: u32 = 0;
@@ -3556,6 +3658,18 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .op = .failure_payload_type, .field = &emitter.refl_failure_payload_type_index },
         .{ .op = .is_integer_type, .field = &emitter.refl_is_integer_index },
         .{ .op = .is_float_type, .field = &emitter.refl_is_float_index },
+        .{ .op = .is_bool_type, .field = &emitter.refl_is_bool_index },
+        .{ .op = .is_string_type, .field = &emitter.refl_is_string_index },
+        .{ .op = .is_record_type, .field = &emitter.refl_is_record_index },
+        .{ .op = .is_enum_type, .field = &emitter.refl_is_enum_index },
+        .{ .op = .is_optional_type, .field = &emitter.refl_is_optional_index },
+        .{ .op = .is_slice_type, .field = &emitter.refl_is_slice_index },
+        .{ .op = .is_array_type, .field = &emitter.refl_is_array_index },
+        .{ .op = .array_element, .field = &emitter.refl_array_element_index },
+        .{ .op = .variant_field_name, .field = &emitter.refl_variant_field_name_index },
+        .{ .op = .is_signed_integer_type, .field = &emitter.refl_is_signed_index },
+        .{ .op = .is_unsigned_integer_type, .field = &emitter.refl_is_unsigned_index },
+        .{ .op = .is_pointer_type, .field = &emitter.refl_is_pointer_index },
     };
     for (refl_assign) |entry| {
         if (refl_needs.contains(entry.op)) {
@@ -3617,7 +3731,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         }
         refl_blob_off = try emitter.appendRodata(tables.names);
         field_data = refl_blob_off;
-        if (refl_needs.contains(.field_name)) {
+        if (refl_needs.contains(.field_name) or refl_needs.contains(.variant_field_name)) {
             encoded.clearRetainingCapacity();
             for (tables.fields) |field| {
                 const entry = [2]u64{ field.name.start, field.name.count };
@@ -3790,6 +3904,18 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_failure_payload_type_index != null) try funcs.append(allocator, try genReflOptionalLookup(&emitter, 1));
     if (emitter.refl_is_integer_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.i8), @backingInt(records.TypeId.u64)));
     if (emitter.refl_is_float_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.f32), @backingInt(records.TypeId.f64)));
+    if (emitter.refl_is_bool_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.boolean), @backingInt(records.TypeId.boolean)));
+    if (emitter.refl_is_string_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.string), @backingInt(records.TypeId.string)));
+    if (emitter.refl_is_signed_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.i8), @backingInt(records.TypeId.i64)));
+    if (emitter.refl_is_unsigned_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.u8), @backingInt(records.TypeId.u64)));
+    if (emitter.refl_is_record_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{@backingInt(metadata.Kind.record)}));
+    if (emitter.refl_is_enum_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{@backingInt(metadata.Kind.enumeration)}));
+    if (emitter.refl_is_optional_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{@backingInt(metadata.Kind.optional)}));
+    if (emitter.refl_is_slice_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{@backingInt(metadata.Kind.slice)}));
+    if (emitter.refl_is_array_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{@backingInt(metadata.Kind.array)}));
+    if (emitter.refl_is_pointer_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{ @backingInt(metadata.Kind.single_pointer), @backingInt(metadata.Kind.many_pointer) }));
+    if (emitter.refl_array_element_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{8}));
+    if (emitter.refl_variant_field_name_index != null) try funcs.append(allocator, try genReflVariantFieldName(&emitter, field_names));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -3910,6 +4036,18 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_failure_payload_type", .idx = emitter.refl_failure_payload_type_index },
         .{ .name = "ko_ext_is_integer_type", .idx = emitter.refl_is_integer_index },
         .{ .name = "ko_ext_is_float_type", .idx = emitter.refl_is_float_index },
+        .{ .name = "ko_ext_is_bool_type", .idx = emitter.refl_is_bool_index },
+        .{ .name = "ko_ext_is_string_type", .idx = emitter.refl_is_string_index },
+        .{ .name = "ko_ext_is_record_type", .idx = emitter.refl_is_record_index },
+        .{ .name = "ko_ext_is_enum_type", .idx = emitter.refl_is_enum_index },
+        .{ .name = "ko_ext_is_optional_type", .idx = emitter.refl_is_optional_index },
+        .{ .name = "ko_ext_is_slice_type", .idx = emitter.refl_is_slice_index },
+        .{ .name = "ko_ext_is_array_type", .idx = emitter.refl_is_array_index },
+        .{ .name = "ko_ext_array_element", .idx = emitter.refl_array_element_index },
+        .{ .name = "ko_ext_variant_field_name", .idx = emitter.refl_variant_field_name_index },
+        .{ .name = "ko_ext_is_signed_integer_type", .idx = emitter.refl_is_signed_index },
+        .{ .name = "ko_ext_is_unsigned_integer_type", .idx = emitter.refl_is_unsigned_index },
+        .{ .name = "ko_ext_is_pointer_type", .idx = emitter.refl_is_pointer_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;
@@ -4198,6 +4336,76 @@ test "the three-file metaprogramming example runs interpreted and natively" {
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
     try std.testing.expectEqualStrings("42\n", outcome.stdout);
+}
+
+test "generated JSON serializers run interpreted and natively" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/serialize/main.ko", aa);
+    var failure: ?@import("modules.zig").Diagnostic = null;
+    const graph = try @import("modules.zig").load(io, aa, entry, &failure);
+    var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+    var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
+    defer image.deinit();
+    // Interpreted through the pipeline with an IO host capturing print_line.
+    var capture: std.Io.Writer.Allocating = .init(aa);
+    defer capture.deinit();
+    const files: @import("runtime.zig").Files = .{ .io = io, .allocator = aa, .out = &capture.writer };
+    var run_arena = std.heap.ArenaAllocator.init(allocator);
+    defer run_arena.deinit();
+    try std.testing.expectEqual(interpreter.Value{ .integer = 217 }, try image.runInArenaWithHost(&.{}, files.host(), &run_arena));
+    try std.testing.expectEqualStrings(
+        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42}\n" ++
+            "{\"value\":3,\"next\":{\"value\":2,\"next\":{\"value\":1,\"next\":null}}}\n",
+        capture.written(),
+    );
+    const module = try ir.lowerModule(allocator, &image.program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const outcome = try linkAndRun(allocator, object, null);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(outcome.exited_cleanly);
+    try std.testing.expectEqualStrings(
+        "{\"name\":\"Ada \\\"A\\\" Lovelace\",\"age\":36,\"address\":{\"city\":\"Accra\",\"country\":\"Ghana\"},\"email\":\"ada@example.com\",\"tags\":[\"math\",\"code\"],\"scores\":[1,2,3],\"favorite\":{\"Pair\":{\"first\":5,\"second\":7}},\"active\":true,\"debt\":-42}\n" ++
+            "{\"value\":3,\"next\":{\"value\":2,\"next\":{\"value\":1,\"next\":null}}}\n" ++
+            "217\n",
+        outcome.stdout,
+    );
+}
+
+test "handler-generated specialized map runs interpreted and natively" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/hashmap/main.ko", aa);
+    var failure: ?@import("modules.zig").Diagnostic = null;
+    const graph = try @import("modules.zig").load(io, aa, entry, &failure);
+    var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+    var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
+    defer image.deinit();
+    try std.testing.expectEqual(interpreter.Value{ .integer = 24 }, try image.run());
+    const module = try ir.lowerModule(allocator, &image.program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const outcome = try linkAndRun(allocator, object, null);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(outcome.exited_cleanly);
+    try std.testing.expectEqualStrings("24\n", outcome.stdout);
 }
 
 test "inline metaprogramming in the entry module runs interpreted and natively" {
@@ -4585,6 +4793,22 @@ test "x86 emission defines the semantic type predicates natively" {
         \\    return total;
         \\}
     , null, "111111\n");
+}
+
+test "signed add and subtract of negative values do not trap" {
+    // Regression: the 128-bit add/sub path zero-extended operands, so any
+    // negative signed result failed the range check as a false overflow.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    a: i64 = -42;
+        \\    b: i64 = 7;
+        \\    return u64(-(a + b)) * 100 + u64(b - a);
+        \\}
+    , null, "3549\n");
+    try expectX86(std.testing.allocator,
+        \\f :: (x: i64) -> i64 { return x - 100; }
+        \\main :: () -> u64 { return u64(-f(-42)); }
+    , null, "142\n");
 }
 
 test "match statements whose arms all return lower at block end" {
