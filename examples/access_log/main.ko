@@ -1,0 +1,120 @@
+import request;
+import std.io;
+
+SLOTS :: 8192;
+PATH_LIMIT :: 4096;
+TOP_LIMIT :: 10;
+MAX_BYTES :: 18446744073709551615;
+
+PathCount :: struct {
+    path: string,
+    hits: u64,
+    server_errors: u64,
+    first_seen: u64,
+}
+
+main :: (path: string) -> !u64 {
+    lines := try io.read_lines(path);
+    statuses: []u64 = fill_slice(6, 0);
+    paths: []PathCount = fill_slice(SLOTS, PathCount {
+        path: "", hits: 0, server_errors: 0, first_seen: 0,
+    });
+    accepted: u64 = 0;
+    skipped: u64 = 0;
+    tracked: u64 = 0;
+    untracked: u64 = 0;
+    bytes: u64 = 0;
+    bytes_overflow := false;
+
+    for line in lines {
+        if request.parse(line) |row| {
+            accepted += 1;
+            statuses[row.status / 100] += 1;
+            if row.bytes > MAX_BYTES - bytes {
+                bytes_overflow = true;
+            } else {
+                bytes += row.bytes;
+            }
+            if !tally_path(paths, row, accepted, &tracked) { untracked += 1; }
+        } else {
+            skipped += 1;
+        }
+    }
+
+    print_count("Requests: ", accepted);
+    print_count("Skipped lines: ", skipped);
+    if bytes_overflow {
+        io.print_line("Response bytes: exceeds u64");
+    } else {
+        print_count("Response bytes: ", bytes);
+    }
+    print_count("1xx: ", statuses[1]);
+    print_count("2xx: ", statuses[2]);
+    print_count("3xx: ", statuses[3]);
+    print_count("4xx: ", statuses[4]);
+    print_count("5xx: ", statuses[5]);
+    if untracked > 0 {
+        print_count("Requests excluded from path ranking (path limit): ", untracked);
+    }
+    print_top(paths);
+    return accepted;
+}
+
+private tally_path :: (paths: []PathCount, row: request.Request, sequence: u64, tracked: *u64) -> bool {
+    slot := path_slot(paths, row.path);
+    entry := paths[slot];
+    if entry.hits == 0 {
+        if tracked.* == PATH_LIMIT { return false; }
+        tracked.* = tracked.* + 1;
+        entry.path = row.path;
+        entry.first_seen = sequence;
+    }
+    entry.hits += 1;
+    if row.status >= 500 { entry.server_errors += 1; }
+    paths[slot] = entry;
+    return true;
+}
+
+private path_slot :: (paths: []PathCount, path: string) -> u64 {
+    // Reduce on each byte so the hash needs no wrapping arithmetic.
+    hash: u64 = 0;
+    for i in 0..path.len {
+        hash = (hash * 131 + u64(path[i])) % 2147483647;
+    }
+    slot := hash % paths.len;
+    while paths[slot].hits != 0 && paths[slot].path != path {
+        slot = (slot + 1) % paths.len;
+    }
+    return slot;
+}
+
+private print_top :: (paths: []PathCount) -> void {
+    io.print_line("Top tracked paths (requests, 5xx, path):");
+    for rank in 0..TOP_LIMIT {
+        best := paths.len;
+        for i in 0..paths.len {
+            if paths[i].hits == 0 { continue; }
+            if best != paths.len {
+                if paths[i].hits < paths[best].hits { continue; }
+                if paths[i].hits == paths[best].hits &&
+                    paths[i].first_seen > paths[best].first_seen { continue; }
+            }
+            best = i;
+        }
+        if best == paths.len { break; }
+        io.print_u64(paths[best].hits);
+        io.print_text("  ");
+        io.print_u64(paths[best].server_errors);
+        io.print_text("  ");
+        io.print_line(paths[best].path);
+        // Reporting is the final consumer, so retire each row after printing it.
+        entry := paths[best];
+        entry.hits = 0;
+        paths[best] = entry;
+    }
+}
+
+private print_count :: (label: string, count: u64) -> void {
+    io.print_text(label);
+    io.println_u64(count);
+}

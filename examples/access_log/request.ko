@@ -1,0 +1,94 @@
+// Parse the fields shared by Common and Combined access logs.
+import std.strings;
+
+Request :: struct {
+    path: string,
+    status: u64,
+    bytes: u64,
+}
+
+parse :: (line: string) -> ?Request {
+    // The timestamp can contain spaces. Start scanning the request after it.
+    stamp_end := if strings.index_of(line, ']') |index| { index } else { return none; };
+    open := skip_spaces(line, stamp_end + 1);
+    if open == line.len || line[open] != '"' { return none; }
+    close := if find_byte(line, open + 1, '"') |index| { index } else { return none; };
+
+    method_end := if find_byte(line, open + 1, ' ') |index| { index } else { return none; };
+    if method_end == open + 1 || method_end >= close { return none; }
+    target_start := method_end + 1;
+    target_end := if find_byte(line, target_start, ' ') |index| { index } else { return none; };
+    if target_end <= target_start || target_end + 1 >= close { return none; }
+    if line[target_start] != '/' { return none; }
+    if close - target_end < 7 { return none; }
+    if line[target_end + 1..target_end + 6] != "HTTP/" { return none; }
+
+    // Keep paths safe to print and group query variants under the same route.
+    path_end := target_end;
+    for i in target_start..target_end {
+        byte := line[i];
+        if byte < 33 || byte > 126 { return none; }
+        if byte == '?' && path_end == target_end { path_end = i; }
+    }
+
+    if close + 1 == line.len || line[close + 1] != ' ' { return none; }
+    status_start := skip_spaces(line, close + 1);
+    status_end := word_end(line, status_start);
+    if status_end - status_start != 3 { return none; }
+    status := strings.parse_u64(line[status_start..status_end]) or return none;
+    if status < 100 || status > 599 { return none; }
+
+    bytes_start := skip_spaces(line, status_end);
+    bytes_end := word_end(line, bytes_start);
+    token := line[bytes_start..bytes_end];
+    bytes: u64 = 0;
+    if token != "-" {
+        bytes = strings.parse_u64(token) or return none;
+    }
+    return Request { path: line[target_start..path_end], status: status, bytes: bytes };
+}
+
+test parses_fields_and_strips_query :: () -> bool {
+    line := "192.0.2.1 - - [15/Dec/2026:10:00:00 +0000] \"GET /a/b?x=1 HTTP/1.1\" 200 42 \"-\" \"ua\"";
+    if parse(line) |row| {
+        return row.path == "/a/b" && row.status == 200 && row.bytes == 42;
+    }
+    return false;
+}
+
+test dash_bytes_count_as_zero :: () -> bool {
+    line := "192.0.2.4 - - [15/Dec/2026:10:00:03 +0000] \"HEAD /missing HTTP/1.0\" 404 -";
+    if parse(line) |row| {
+        return row.path == "/missing" && row.status == 404 && row.bytes == 0;
+    }
+    return false;
+}
+
+test rejects_malformed_lines :: () -> bool {
+    if parse("no timestamp here") |row| { return false; }
+    if parse("192.0.2.1 - - [15/Dec/2026:10:00:00 +0000] \"GET /x HTTP/1.1\" 20 5") |row| { return false; }
+    if parse("192.0.2.1 - - [15/Dec/2026:10:00:00 +0000] \"GET x HTTP/1.1\" 200 5") |row| { return false; }
+    if parse("192.0.2.1 - - [15/Dec/2026:10:00:00 +0000] \"GET /x\" 200 5") |row| { return false; }
+    if parse("192.0.2.1 - - [15/Dec/2026:10:00:00 +0000] \"GET /x HTTP/1.1\" 999 5") |row| { return false; }
+    return true;
+}
+
+private find_byte :: (text: string, start: u64, byte: u8) -> ?u64 {
+    for i in start..text.len {
+        if text[i] == byte { return i; }
+    }
+    return none;
+}
+
+private skip_spaces :: (text: string, start: u64) -> u64 {
+    i := start;
+    while i < text.len && text[i] == ' ' { i += 1; }
+    return i;
+}
+
+private word_end :: (text: string, start: u64) -> u64 {
+    i := start;
+    while i < text.len && text[i] != ' ' { i += 1; }
+    return i;
+}
+

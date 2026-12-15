@@ -170,10 +170,11 @@ parse_u64 :: (text: string) -> !u64 {
         if b < '0' || b > '9' {
             return fail("invalid integer");
         }
-        if value > limit / 10 {
+        digit := u64(b - '0');
+        if value > (limit - digit) / 10 {
             return fail("integer overflow");
         }
-        value = value * 10 + u64(b - '0');
+        value = value * 10 + digit;
     }
     return value;
 }

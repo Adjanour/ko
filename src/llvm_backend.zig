@@ -37,6 +37,7 @@ const records = @import("records.zig");
 const modules = @import("modules.zig");
 const runtime = @import("runtime.zig");
 const ir_interpreter = @import("ir_interpreter.zig");
+const x86_backend = @import("x86_backend.zig");
 
 pub const EmitError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     UnsupportedIrOperation,
@@ -2592,6 +2593,35 @@ fn runCorpusCase(allocator: std.mem.Allocator, case: CorpusCase) !void {
         try std.testing.expectEqualStrings(case.expected_native_stdout, outcome.stdout);
     }
 
+    // Engine 4: direct x86-64 ELF emitter, linked and run the same way.
+    {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try x86_backend.emitObject(allocator, &module, &aw.writer);
+        const object = try aw.toOwnedSlice();
+        defer allocator.free(object);
+        var dir = std.testing.tmpDir(.{});
+        defer dir.cleanup();
+        try dir.dir.writeFile(io, .{ .sub_path = "prog.o", .data = object });
+        const obj_path = try dir.dir.realPathFileAlloc(io, "prog.o", allocator);
+        defer allocator.free(obj_path);
+        const exe_path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(obj_path).?, "prog" });
+        defer allocator.free(exe_path);
+        const compiled = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "cc", obj_path, "-o", exe_path } });
+        defer allocator.free(compiled.stdout);
+        defer allocator.free(compiled.stderr);
+        try std.testing.expect(compiled.term.success());
+        const run_argv = try allocator.alloc([]const u8, arg_paths.len + 1);
+        defer allocator.free(run_argv);
+        run_argv[0] = exe_path;
+        @memcpy(run_argv[1..], arg_paths);
+        const ran = try std.process.run(allocator, io, .{ .argv = run_argv });
+        defer allocator.free(ran.stdout);
+        defer allocator.free(ran.stderr);
+        try std.testing.expect(ran.term.success());
+        try std.testing.expectEqualStrings(case.expected_native_stdout, ran.stdout);
+    }
+
     // Guest tests anywhere in the graph (including stdlib dependencies).
     {
         var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -2631,6 +2661,13 @@ test "differential corpus: examples agree across AST, IR, and native engines" {
         .{ .source = "examples/arena/main.ko", .expected_native_stdout = "1047002\n", .expected_result = .{ .integer = 1047002 } },
         .{ .source = "examples/std_demo/main.ko", .expected_printed = "answer=42\n1007\n", .expected_native_stdout = "answer=42\n1007\n", .expected_result = .unit },
         .{ .source = "examples/line_count/main.ko", .args = &.{ "@examples/line_count/main.ko", "import" }, .expected_native_stdout = "2\n", .expected_result = .{ .integer = 2 } },
+        .{
+            .source = "examples/access_log/main.ko",
+            .args = &.{"@examples/access_log/sample.log"},
+            .expected_printed = "Requests: 11\nSkipped lines: 2\nResponse bytes: 895\n1xx: 0\n2xx: 6\n3xx: 1\n4xx: 2\n5xx: 2\nTop tracked paths (requests, 5xx, path):\n4  2  /api/items\n3  0  /health\n1  0  /missing\n1  0  /static/logo.png\n1  0  /api/users/42\n1  0  /favicon.ico\n",
+            .expected_native_stdout = "Requests: 11\nSkipped lines: 2\nResponse bytes: 895\n1xx: 0\n2xx: 6\n3xx: 1\n4xx: 2\n5xx: 2\nTop tracked paths (requests, 5xx, path):\n4  2  /api/items\n3  0  /health\n1  0  /missing\n1  0  /static/logo.png\n1  0  /api/users/42\n1  0  /favicon.ico\n11\n",
+            .expected_result = .{ .integer = 11 },
+        },
     };
     for (cases) |case| try runCorpusCase(allocator, case);
 }

@@ -122,10 +122,18 @@ pub fn main(init: std.process.Init) !void {
         if (failed) return std.process.exit(1);
         return;
     }
+    validateEntryArguments(&program, values.len);
     const files: ko.runtime.Files = .{ .io = init.io, .allocator = arena, .out = &writer.interface };
     const result = try program.runInArena("main", values, files.host(), init.arena);
     try printResult(&writer.interface, result);
     try writer.interface.flush();
+}
+
+fn validateEntryArguments(program: *const ko.interpreter.Program, count: usize) void {
+    const expected = program.procedureParameterCount("main") orelse return;
+    if (count == expected) return;
+    std.debug.print("main expects {d} program argument(s), but received {d}. Pass program arguments after '--'.\n", .{ expected, count });
+    std.process.exit(1);
 }
 
 fn loadGraph(init: std.process.Init, path: []const u8, dependencies: []const ko.modules.Dependency) !ko.modules.SourceGraph {
@@ -320,6 +328,7 @@ fn runBuild(
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     switch (output) {
         .run => {
+            validateEntryArguments(&image.program, arguments.len);
             const files: ko.runtime.Files = .{ .io = init.io, .allocator = init.arena.allocator(), .out = &writer.interface };
             try printResult(&writer.interface, try image.runInArenaWithHost(arguments, files.host(), init.arena));
         },

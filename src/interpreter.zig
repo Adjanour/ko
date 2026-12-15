@@ -258,6 +258,12 @@ pub const Program = struct {
         return program.forest.span(declaration);
     }
 
+    pub fn procedureParameterCount(program: *const Program, name: []const u8) ?usize {
+        const declaration = program.entryDeclaration(name) orelse return null;
+        const procedure = program.forest.child(declaration);
+        return program.children(program.children(procedure)[0]).len;
+    }
+
     fn entryDeclaration(program: *const Program, name: []const u8) ?Ast.NodeId {
         for (0..program.forest.fileCount()) |file| {
             if (program.forest.moduleOfFile(@intCast(file)) != 0) continue;
