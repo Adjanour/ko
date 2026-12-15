@@ -1830,7 +1830,7 @@ const ScalarChecker = struct {
                     if (self.forest.tokenTag(operator) != .equal and ty != .integer and ty != .float)
                         return self.fail(left, .expected_numeric);
                     switch (self.forest.tokenTag(operator)) {
-                        .ampersand_equal, .pipe_equal, .caret_equal, .shift_left_equal, .shift_right_equal => {
+                        .ampersand_equal, .pipe_equal, .caret_equal, .angle_bracket_left_angle_bracket_left_equal, .angle_bracket_right_angle_bracket_right_equal => {
                             if (ty != .integer) return self.fail(left, .expected_numeric);
                         },
                         else => {},

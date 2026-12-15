@@ -69,8 +69,8 @@ pub const Token = struct {
         angle_bracket_right, // >
         angle_bracket_left_equal, // <=
         angle_bracket_right_equal, // >=
-        shift_left, // <<
-        shift_right, // >>
+        angle_bracket_left_angle_bracket_left, // <<
+        angle_bracket_right_angle_bracket_right, // >>
 
         plus_equal, // +=
         minus_equal, // -=
@@ -79,8 +79,8 @@ pub const Token = struct {
         ampersand_equal, // &=
         pipe_equal, // |=
         caret_equal, // ^=
-        shift_left_equal, // <<=
-        shift_right_equal, // >>=
+        angle_bracket_left_angle_bracket_left_equal, // <<=
+        angle_bracket_right_angle_bracket_right_equal, // >>=
         minus_angle_bracket_right, // ->
 
         pipe_angle_bracket_right, // |>
@@ -654,10 +654,10 @@ pub const Tokenizer = struct {
                     '<' => {
                         self.byte_offset += 1;
                         if (self.source[self.byte_offset] == '=') {
-                            token.tag = .shift_left_equal;
+                            token.tag = .angle_bracket_left_angle_bracket_left_equal;
                             self.byte_offset += 1;
                         } else {
-                            token.tag = .shift_left;
+                            token.tag = .angle_bracket_left_angle_bracket_left;
                         }
                     },
                     else => token.tag = .angle_bracket_left,
@@ -674,10 +674,10 @@ pub const Tokenizer = struct {
                     '>' => {
                         self.byte_offset += 1;
                         if (self.source[self.byte_offset] == '=') {
-                            token.tag = .shift_right_equal;
+                            token.tag = .angle_bracket_right_angle_bracket_right_equal;
                             self.byte_offset += 1;
                         } else {
-                            token.tag = .shift_right;
+                            token.tag = .angle_bracket_right_angle_bracket_right;
                         }
                     },
                     else => token.tag = .angle_bracket_right,
@@ -926,10 +926,10 @@ test "tokenizer: Kō operators have exact spans" {
         .{ .source = "~", .expected = &.{.{ .tag = .tilde, .start = 0, .end = 1 }} },
         .{ .source = "&=", .expected = &.{.{ .tag = .ampersand_equal, .start = 0, .end = 2 }} },
         .{ .source = "|=", .expected = &.{.{ .tag = .pipe_equal, .start = 0, .end = 2 }} },
-        .{ .source = "<<", .expected = &.{.{ .tag = .shift_left, .start = 0, .end = 2 }} },
-        .{ .source = ">>", .expected = &.{.{ .tag = .shift_right, .start = 0, .end = 2 }} },
-        .{ .source = "<<=", .expected = &.{.{ .tag = .shift_left_equal, .start = 0, .end = 3 }} },
-        .{ .source = ">>=", .expected = &.{.{ .tag = .shift_right_equal, .start = 0, .end = 3 }} },
+        .{ .source = "<<", .expected = &.{.{ .tag = .angle_bracket_left_angle_bracket_left, .start = 0, .end = 2 }} },
+        .{ .source = ">>", .expected = &.{.{ .tag = .angle_bracket_right_angle_bracket_right, .start = 0, .end = 2 }} },
+        .{ .source = "<<=", .expected = &.{.{ .tag = .angle_bracket_left_angle_bracket_left_equal, .start = 0, .end = 3 }} },
+        .{ .source = ">>=", .expected = &.{.{ .tag = .angle_bracket_right_angle_bracket_right_equal, .start = 0, .end = 3 }} },
     };
 
     for (cases) |case| {

@@ -1254,8 +1254,8 @@ const Builder = struct {
             .ampersand_equal => .{ .bit_and = .{ previous, replacement } },
             .pipe_equal => .{ .bit_or = .{ previous, replacement } },
             .caret_equal => .{ .bit_xor = .{ previous, replacement } },
-            .shift_left_equal => .{ .shift_left = .{ previous, replacement } },
-            .shift_right_equal => .{ .shift_right = .{ previous, replacement } },
+            .angle_bracket_left_angle_bracket_left_equal => .{ .shift_left = .{ previous, replacement } },
+            .angle_bracket_right_angle_bracket_right_equal => .{ .shift_right = .{ previous, replacement } },
             else => return error.UnsupportedIrOperation,
         }) else replacement;
         if (element) |access| {

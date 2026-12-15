@@ -867,8 +867,8 @@ const Frame = struct {
                         .ampersand_equal => .bit_and,
                         .pipe_equal => .bit_or,
                         .caret_equal => .bit_xor,
-                        .shift_left_equal => .shift_left,
-                        .shift_right_equal => .shift_right,
+                        .angle_bracket_left_angle_bracket_left_equal => .shift_left,
+                        .angle_bracket_right_angle_bracket_right_equal => .shift_right,
                         else => unreachable,
                     };
                     break :blk try arithmetic(operation, program.checked.typeOf(left).?, old, rhs);
