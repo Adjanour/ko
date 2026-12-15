@@ -1,0 +1,138 @@
+// Build-time metaprogramming for main.ko. Everything here runs during
+// `ko build <main.ko> <build.ko>`, executed on the IR interpreter with the
+// reflection host services (type_name, field_*, variant_*, ...). The build
+// procedures are ordinary Kō: they loop, sieve, string-build and inspect
+// the checked type tables, then submit new declarations with emit_source.
+//
+// Self-contained (no imports): the build module's layout pass does not
+// resolve cross-module record types in annotations, so the small builder
+// below is local. It is the same copy-out/write-back pattern as std.strings.
+
+Builder :: struct { buffer: []u8, len: u64 }
+
+b_init :: () -> Builder {
+    return Builder { buffer: fill_slice(0, 0), len: 0 };
+}
+
+b_grow :: (b: *Builder, extra: u64) -> void {
+    state := b.*;
+    needed := state.len + extra;
+    if needed <= state.buffer.len {
+        return;
+    }
+    new_capacity: u64 = 16;
+    if state.buffer.len > new_capacity {
+        new_capacity = state.buffer.len;
+    }
+    while new_capacity < needed {
+        new_capacity *= 2;
+    }
+    grown: []u8 = fill_slice(new_capacity, 0);
+    for i in 0..state.len {
+        grown[i] = state.buffer[i];
+    }
+    state.buffer = grown;
+    b.* = state;
+}
+
+b_write_byte :: (b: *Builder, byte: u8) -> void {
+    b_grow(b, 1);
+    state := b.*;
+    state.buffer[state.len] = byte;
+    state.len += 1;
+    b.* = state;
+}
+
+b_write_string :: (b: *Builder, text: string) -> void {
+    b_grow(b, text.len);
+    state := b.*;
+    for i in 0..text.len {
+        state.buffer[state.len + i] = text[i];
+    }
+    state.len += text.len;
+    b.* = state;
+}
+
+b_append_u64 :: (b: *Builder, value: u64) -> void {
+    digits: []u8 = fill_slice(20, 0);
+    pos: u64 = 20;
+    remaining := value;
+    if remaining == 0 {
+        b_write_byte(b, '0');
+        return;
+    }
+    while remaining > 0 {
+        pos -= 1;
+        digits[pos] = u8(remaining % 10 + '0');
+        remaining /= 10;
+    }
+    for i in pos..20 {
+        b_write_byte(b, digits[i]);
+    }
+}
+
+build :: () {
+    // Sieve the primes below 20 at compile time and emit them as a table.
+    b := b_init();
+    b_write_string(&b, "primes :: () -> [8]u64 { return [");
+    first := true;
+    for n in 2..20 {
+        is_prime := true;
+        for d in 2..n {
+            if n % d == 0 { is_prime = false; }
+        }
+        if is_prime {
+            if !first { b_write_string(&b, ", "); }
+            first = false;
+            b_append_u64(&b, u64(n));
+        }
+    }
+    b_write_string(&b, "]; }");
+    emit_source(bytes_to_string(b.buffer[0..b.len]));
+}
+
+// For Point and Player, generate describe_<Type> summing the plain-integer
+// fields with weights (index + 1) chosen after inspecting the layout.
+// Optional/wrapper fields are skipped (their field_type is not u8/u64).
+type_decl_checked :: (id: u64, count: u64) {
+    name := type_name(id);
+    if name != "Point" && name != "Player" {
+        return;
+    }
+    b := b_init();
+    b_write_string(&b, "describe_");
+    b_write_string(&b, name);
+    b_write_string(&b, " :: (value: ");
+    b_write_string(&b, name);
+    b_write_string(&b, ") -> u64 { return ");
+    first := true;
+    for i in 0..count {
+        field_ty := field_type(id, i);
+        if field_ty == 5 || field_ty == 8 {
+            if !first { b_write_string(&b, " + "); }
+            first = false;
+            b_write_string(&b, "u64(value.");
+            b_write_string(&b, field_name(id, i));
+            b_write_string(&b, ") * ");
+            b_append_u64(&b, i + 1);
+        }
+    }
+    if first {
+        b_write_string(&b, "0");
+    }
+    b_write_string(&b, "; }");
+    emit_source(bytes_to_string(b.buffer[0..b.len]));
+}
+
+enum_decl_checked :: (id: u64, count: u64) {
+    if type_name(id) != "Color" {
+        return;
+    }
+    b := b_init();
+    b_write_string(&b, "color_variant_count :: ");
+    b_append_u64(&b, variant_count(id));
+    b_write_string(&b, ";\ncolor_pair_fields :: ");
+    b_append_u64(&b, variant_field_count(id, 1));
+    b_write_string(&b, ";");
+    emit_source(bytes_to_string(b.buffer[0..b.len]));
+}
