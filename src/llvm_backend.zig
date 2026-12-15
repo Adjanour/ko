@@ -1138,7 +1138,7 @@ const Emitter = struct {
             }
         }
 
-        fn binaryNumeric(self: *FunctionEmitter, op: enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, less, greater, less_eq, greater_eq }, ty: sema.ScalarType, a: ir.ValueId, b: ir.ValueId, result: ir.ValueId) EmitError!void {
+        fn binaryNumeric(self: *FunctionEmitter, op: enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, wrapping_add, wrapping_sub, wrapping_mul, less, greater, less_eq, greater_eq }, ty: sema.ScalarType, a: ir.ValueId, b: ir.ValueId, result: ir.ValueId) EmitError!void {
             const emitter = self.emitter;
             const av = try self.loadScalar(a);
             const bv = try self.loadScalar(b);
@@ -1165,7 +1165,7 @@ const Emitter = struct {
                             };
                             try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, llvm_ty, av, bv });
                         },
-                        .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => return error.UnsupportedIrOperation,
+                        .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul => return error.UnsupportedIrOperation,
                     }
                     try self.storeScalar(result, temp);
                 },
@@ -1220,21 +1220,47 @@ const Emitter = struct {
                             try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, bv });
                             try self.storeScalar(result, temp);
                         },
+                        .wrapping_add, .wrapping_sub, .wrapping_mul => {
+                            // Plain LLVM arithmetic wraps by definition.
+                            const temp = try self.freshTemp();
+                            const opcode = switch (op) {
+                                .wrapping_add => "add",
+                                .wrapping_sub => "sub",
+                                else => "mul",
+                            };
+                            try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, bv });
+                            try self.storeScalar(result, temp);
+                        },
                         .shift_left, .shift_right => {
-                            // Convert the count to the LHS width (sext/zext
-                            // by its own signedness), then trap count >= bits
-                            // (also catches negative counts via uge).
+                            // Range-check the count in its own width first
+                            // (negative or >= bits traps), then convert to
+                            // the LHS width (sext/zext/trunc as needed).
                             const count_ty = self.scalarTypeOf(b);
                             const count_bits = try emitter.intBits(count_ty);
+                            const count_name = try emitter.intType(count_ty);
+                            if (isSigned(count_ty.integer)) {
+                                const neg = try self.freshTemp();
+                                const big = try self.freshTemp();
+                                const either = try self.freshTemp();
+                                try self.write("  {s} = icmp slt {s} {s}, 0\n", .{ neg, count_name, bv });
+                                try self.write("  {s} = icmp sge {s} {s}, {d}\n", .{ big, count_name, bv, bits });
+                                try self.write("  {s} = or i1 {s}, {s}\n", .{ either, neg, big });
+                                try self.trap(.overflow, either);
+                            } else {
+                                const too_big = try self.freshTemp();
+                                try self.write("  {s} = icmp uge {s} {s}, {d}\n", .{ too_big, count_name, bv, bits });
+                                try self.trap(.overflow, too_big);
+                            }
                             var count_val = bv;
                             if (count_bits != bits) {
                                 const widened = try self.freshTemp();
-                                try self.write("  {s} = {s} {s} {s} to {s}\n", .{ widened, if (isSigned(count_ty.integer)) "sext" else "zext", try emitter.intType(count_ty), bv, int_name });
+                                const opcode = if (count_bits < bits)
+                                    (if (isSigned(count_ty.integer)) "sext" else "zext")
+                                else
+                                    "trunc";
+                                try self.write("  {s} = {s} {s} {s} to {s}\n", .{ widened, opcode, count_name, bv, int_name });
                                 count_val = widened;
                             }
-                            const too_big = try self.freshTemp();
-                            try self.write("  {s} = icmp uge {s} {s}, {d}\n", .{ too_big, int_name, count_val, bits });
-                            try self.trap(.overflow, too_big);
                             const temp = try self.freshTemp();
                             const opcode = switch (op) {
                                 .shift_left => "shl",
@@ -1607,7 +1633,7 @@ const Emitter = struct {
                     try self.loadWrapperPayload(try self.valueSlot(operand), self.scalarTypeOf(operand), id);
                 },
                 .numeric_cast => |operand| try self.emitCast(id, operand),
-                .type_value, .optional_type, .layout_size, .construct_record => return error.UnsupportedIrOperation,
+                .type_value, .optional_type, .layout_size, .construct_record, .slice_type, .pointer_type, .many_pointer_type, .array_type => return error.UnsupportedIrOperation,
                 .parameter => {
                     const arg = self.param_slots[id];
                     if (arg == std.math.maxInt(usize)) return error.InvalidIr;
@@ -1730,6 +1756,9 @@ const Emitter = struct {
                 .bit_xor => |operands| try self.binaryNumeric(.bit_xor, instruction.ty, operands[0], operands[1], id),
                 .shift_left => |operands| try self.binaryNumeric(.shift_left, instruction.ty, operands[0], operands[1], id),
                 .shift_right => |operands| try self.binaryNumeric(.shift_right, instruction.ty, operands[0], operands[1], id),
+                .wrapping_add => |operands| try self.binaryNumeric(.wrapping_add, instruction.ty, operands[0], operands[1], id),
+                .wrapping_sub => |operands| try self.binaryNumeric(.wrapping_sub, instruction.ty, operands[0], operands[1], id),
+                .wrapping_mul => |operands| try self.binaryNumeric(.wrapping_mul, instruction.ty, operands[0], operands[1], id),
                 .bit_not => |operand| {
                     const loaded = try self.loadScalar(operand);
                     const temp = try self.freshTemp();
@@ -2332,6 +2361,41 @@ fn expectNative(allocator: std.mem.Allocator, source: [:0]const u8, expected_std
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
     try std.testing.expectEqualStrings(expected_stdout, outcome.stdout);
+}
+
+test "LLVM arithmetic agrees with checked semantics on bitwise, shifts, and wrapping" {
+    const allocator = std.testing.allocator;
+    // Bitwise ops and bit-not (width-canonicalized).
+    try expectNative(allocator, "main :: () -> u64 { a: u32 = 12; b: u32 = 10; return u64(a & b) + u64(a | b) * 100 + u64(a ^ b) * 10000 + u64(~a & 255); }", "61651\n");
+    // Arithmetic right shift on signed values.
+    try expectNative(allocator, "main :: () -> u64 { a: i64 = -64; return u64(-(a >> 2)); }", "16\n");
+    // Logical right shift on unsigned values.
+    try expectNative(allocator, "main :: () -> u64 { a: u64 = 1024; return a >> 3; }", "128\n");
+    // Left shift.
+    try expectNative(allocator, "main :: () -> u64 { a: u8 = 3; return u64(a << 4); }", "48\n");
+    // Wrapping arithmetic wraps instead of trapping.
+    try expectNative(allocator, "main :: () -> u64 { a: u8 = 200; b: u8 = 100; return u64(a +% b); }", "44\n");
+    try expectNative(allocator, "main :: () -> u64 { a: i64 = 9223372036854775807; return u64(-((a +% 1) + 1)); }", "9223372036854775807\n");
+    try expectNative(allocator, "main :: () -> u64 { a: u64 = 18446744073709551615; return a *% 2; }", "18446744073709551614\n");
+    // Checked ops still trap on LLVM.
+    {
+        const ll_text = try emitSource(allocator, "main :: () -> u64 { a: i64 = 9223372036854775807; return u64(a + 1); }");
+        defer allocator.free(ll_text);
+        const outcome = try compileAndRun(allocator, ll_text, null, &.{});
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("overflow", outcome.stderr);
+    }
+    {
+        const ll_text = try emitSource(allocator, "main :: () -> u64 { a: u64 = 1; b: u64 = 64; return a << b; }");
+        defer allocator.free(ll_text);
+        const outcome = try compileAndRun(allocator, ll_text, null, &.{});
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("overflow", outcome.stderr);
+    }
 }
 
 test "LLVM emission runs a factorial natively" {

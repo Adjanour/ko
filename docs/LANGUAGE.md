@@ -823,8 +823,8 @@ From lowest to highest:
 | Equality | `== !=` | Left |
 | Comparison | `< > <= >=` | Left |
 | Shift | `<< >>` | Left |
-| Addition | `+ -` | Left |
-| Multiplication | `* / %` | Left |
+| Addition | `+ - +% -%` | Left |
+| Multiplication | `* / % *%` | Left |
 | Unary | `! - ~ try` | Right |
 | Postfix | `.x`, `(...)`, `[...]` | Left |
 
@@ -1375,6 +1375,12 @@ main :: () -> u64 {
 ```
 
 - `optional_type(T)` constructs the same optional type as `?T`.
+- `slice_type(T)`, `pointer_type(T)`, `many_pointer_type(T)`, and
+  `array_type(T, n)` construct the corresponding composite type. These are
+  the building blocks for computed records with composite fields, e.g.
+  `HashMapOf :: (K: type, V: type) -> type { return record_type_of("keys", slice_type(K), ...); }`
+  (see `examples/hashmap/main.ko`). Element types must have a host TypeId
+  denotation (primitives, records, enums, and already-constructed composites).
 - `record_type_of(name, T, ...)` accepts one or more ordered field name and
   type pairs. Its fields can be scalar or record types. Names must be distinct
   identifiers. The constructor expression and the ordered field names and

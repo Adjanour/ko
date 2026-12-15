@@ -18,6 +18,8 @@ pub const Instruction = struct {
     ty: sema.ScalarType,
     operation: Operation,
 
+    pub const TypeCtor = struct { site: Ast.NodeId, operand: ValueId };
+
     pub const Operation = union(enum) {
         constant: i128,
         float: f64,
@@ -39,6 +41,14 @@ pub const Instruction = struct {
         type_value: sema.ScalarType,
         /// `optional_type(T)` applied to a type value.
         optional_type: ValueId,
+        /// `slice_type(T)` / `pointer_type(T)` / `many_pointer_type(T)`:
+        /// intern a composite type for a type-value operand (site for
+        /// preparation-service diagnostics).
+        slice_type: TypeCtor,
+        pointer_type: TypeCtor,
+        many_pointer_type: TypeCtor,
+        /// `array_type(T, n)`: intern an array type.
+        array_type: struct { site: Ast.NodeId, elem: ValueId, len: ValueId },
         /// `layout_size("Name")` applied to a string value; the site identifies the
         /// call for the layout dependency diagnostics in the preparation services.
         layout_size: struct { name: ValueId, site: Ast.NodeId },
@@ -99,6 +109,9 @@ pub const Instruction = struct {
         bit_xor: [2]ValueId,
         shift_left: [2]ValueId,
         shift_right: [2]ValueId,
+        wrapping_add: [2]ValueId,
+        wrapping_sub: [2]ValueId,
+        wrapping_mul: [2]ValueId,
         /// Resolved declaration in the checked program, by file-local identity.
         /// Arguments index Procedure.operands.
         call: struct { declaration: Ast.NodeId, arguments: Range },
@@ -386,6 +399,13 @@ pub const Procedure = struct {
                     .layout_size => |op| {
                         if (!self.validValue(owners, dominators, block_id, op.name, index)) return error.InvalidIr;
                     },
+                    .slice_type, .pointer_type, .many_pointer_type => |op| {
+                        if (!self.validValue(owners, dominators, block_id, op.operand, index)) return error.InvalidIr;
+                    },
+                    .array_type => |op| {
+                        if (!self.validValue(owners, dominators, block_id, op.elem, index)) return error.InvalidIr;
+                        if (!self.validValue(owners, dominators, block_id, op.len, index)) return error.InvalidIr;
+                    },
                     .construct_record => |op| {
                         if (op.arguments.start > self.operands.len or
                             op.arguments.count > self.operands.len - op.arguments.start)
@@ -394,7 +414,7 @@ pub const Procedure = struct {
                             if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                         }
                     },
-                    .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => |values| {
+                    .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul => |values| {
                         for (values) |value| if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                     },
                     .call => |call| {
@@ -1272,6 +1292,9 @@ const Builder = struct {
             .caret_equal => .{ .bit_xor = .{ previous, replacement } },
             .angle_bracket_left_angle_bracket_left_equal => .{ .shift_left = .{ previous, replacement } },
             .angle_bracket_right_angle_bracket_right_equal => .{ .shift_right = .{ previous, replacement } },
+            .plus_percent_equal => .{ .wrapping_add = .{ previous, replacement } },
+            .minus_percent_equal => .{ .wrapping_sub = .{ previous, replacement } },
+            .asterisk_percent_equal => .{ .wrapping_mul = .{ previous, replacement } },
             else => return error.UnsupportedIrOperation,
         }) else replacement;
         if (element) |access| {
@@ -1542,7 +1565,7 @@ const Builder = struct {
                     else => unreachable,
                 });
             },
-            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => blk: {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul => blk: {
                 const left_value = try self.expression(ast.pair(node)[0]);
                 const right_value = try self.expression(ast.pair(node)[1]);
                 break :blk try self.emit(node, switch (tag) {
@@ -1556,6 +1579,9 @@ const Builder = struct {
                     .bit_xor => .{ .bit_xor = .{ left_value, right_value } },
                     .shift_left => .{ .shift_left = .{ left_value, right_value } },
                     .shift_right => .{ .shift_right = .{ left_value, right_value } },
+                    .wrapping_add => .{ .wrapping_add = .{ left_value, right_value } },
+                    .wrapping_sub => .{ .wrapping_sub = .{ left_value, right_value } },
+                    .wrapping_mul => .{ .wrapping_mul = .{ left_value, right_value } },
                     else => unreachable,
                 });
             },
@@ -1659,6 +1685,22 @@ const Builder = struct {
             }
             if (std.mem.eql(u8, name, "optional_type")) {
                 return self.emit(node, .{ .optional_type = try self.expression(site.arguments.at(0)) });
+            }
+            if (std.mem.eql(u8, name, "slice_type")) {
+                return self.emit(node, .{ .slice_type = .{ .site = node, .operand = try self.expression(site.arguments.at(0)) } });
+            }
+            if (std.mem.eql(u8, name, "pointer_type")) {
+                return self.emit(node, .{ .pointer_type = .{ .site = node, .operand = try self.expression(site.arguments.at(0)) } });
+            }
+            if (std.mem.eql(u8, name, "many_pointer_type")) {
+                return self.emit(node, .{ .many_pointer_type = .{ .site = node, .operand = try self.expression(site.arguments.at(0)) } });
+            }
+            if (std.mem.eql(u8, name, "array_type")) {
+                return self.emit(node, .{ .array_type = .{
+                    .site = node,
+                    .elem = try self.expression(site.arguments.at(0)),
+                    .len = try self.expression(site.arguments.at(1)),
+                } });
             }
             if (std.mem.eql(u8, name, "layout_size")) {
                 return self.emit(node, .{ .layout_size = .{
@@ -1862,21 +1904,44 @@ const Builder = struct {
             .pattern_range => {
                 const lo_node, const hi_node = ast.pair(pattern);
                 const lo = try self.expression(lo_node);
-                const hi = try self.expression(hi_node);
-                const check_hi = try self.reserveBlock();
+                // An exclusive hi bound of exactly max+1 (const-folded
+                // sentinel, e.g. 2^64 for u64) is always true for values
+                // of the scrutinee type: skip the hi check entirely
+                // (the constant itself would truncate to 0 in width).
+                const value_ty = self.instructions.items[value].ty;
+                const hi_sentinel = blk: {
+                    const constant = self.program.checked.constantOf(hi_node) orelse break :blk false;
+                    if (constant != .integer or value_ty != .integer) break :blk false;
+                    const bits = interpreter.integerBits(value_ty);
+                    const sentinel: i128 = switch (value_ty.integer) {
+                        .i8, .i16, .i32, .i64 => @as(i128, 1) << (bits - 1),
+                        else => @as(i128, 1) << bits,
+                    };
+                    break :blk constant.integer == sentinel;
+                };
                 const below_lo = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, lo } });
-                try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
-                    .condition = below_lo,
-                    .then_block = failure,
-                    .else_block = check_hi,
-                } } });
-                try self.startBlock(check_hi);
-                const below_hi = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, hi } });
-                try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
-                    .condition = below_hi,
-                    .then_block = success,
-                    .else_block = failure,
-                } } });
+                if (hi_sentinel) {
+                    try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
+                        .condition = below_lo,
+                        .then_block = failure,
+                        .else_block = success,
+                    } } });
+                } else {
+                    const hi = try self.expression(hi_node);
+                    const check_hi = try self.reserveBlock();
+                    try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
+                        .condition = below_lo,
+                        .then_block = failure,
+                        .else_block = check_hi,
+                    } } });
+                    try self.startBlock(check_hi);
+                    const below_hi = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, hi } });
+                    try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
+                        .condition = below_hi,
+                        .then_block = success,
+                        .else_block = failure,
+                    } } });
+                }
             },
             .pattern_variant => {
                 const variant = std.math.cast(u32, self.program.checked.fieldIndexOf(pattern).?) orelse return error.IrTooLarge;

@@ -426,7 +426,7 @@ const Resolver = struct {
                 return self.resolveStatements(parts[2]);
             },
             .break_stmt, .continue_stmt => {},
-            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_and, .logical_or, .recover, .assignment, .range, .index => {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul, .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_and, .logical_or, .recover, .assignment, .range, .index => {
                 const pair = self.forest.pair(node);
                 if (try self.resolveExpr(pair[0])) |diagnostic| return diagnostic;
                 return self.resolveExpr(pair[1]);
@@ -441,6 +441,8 @@ const Resolver = struct {
                     const name = self.forest.tokenText(nameToken(self.forest, callee));
                     break :blk self.lookup(callee, name) == null and (numericType(name) != null or
                         std.mem.eql(u8, name, "fail") or std.mem.eql(u8, name, "optional_type") or
+                        std.mem.eql(u8, name, "slice_type") or std.mem.eql(u8, name, "pointer_type") or
+                        std.mem.eql(u8, name, "many_pointer_type") or std.mem.eql(u8, name, "array_type") or
                         std.mem.eql(u8, name, "layout_size") or std.mem.eql(u8, name, "record_type_of") or
                         std.mem.eql(u8, name, "fill_slice") or std.mem.eql(u8, name, "raw_data") or
                         std.mem.eql(u8, name, "slice_from_parts") or std.mem.eql(u8, name, "trim") or
@@ -583,6 +585,25 @@ fn builtinType(name: []const u8) ?ScalarType {
     if (std.mem.eql(u8, name, "bool")) return .boolean;
     if (std.mem.eql(u8, name, "string")) return .string;
     return numericType(name);
+}
+
+/// Map a type value to its host TypeId when it has a direct denotation
+/// (primitives and already-interned composite/record/enum types).
+pub fn typeIdOf(ty: ScalarType) ?records.TypeId {
+    return switch (ty) {
+        .boolean => .boolean,
+        .string => .string,
+        .unit => .unit,
+        .integer => |kind| std.meta.stringToEnum(records.TypeId, @tagName(kind)),
+        .float => |kind| std.meta.stringToEnum(records.TypeId, @tagName(kind)),
+        .slice => |id| id,
+        .array => |id| id,
+        .pointer => |id| id,
+        .many_pointer => |id| id,
+        .record => |id| id,
+        .enumeration => |id| id,
+        else => null,
+    };
 }
 
 pub const ScalarDiagnostic = struct {
@@ -859,6 +880,9 @@ pub const ProcedurePreparation = struct {
     prepare: *const fn (*anyopaque, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!void,
     layout_size: ?*const fn (*anyopaque, []const u8, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!usize = null,
     construct_record: ?*const fn (*anyopaque, Ast.NodeId, []const Value) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_slice: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_pointer: ?*const fn (*anyopaque, Ast.NodeId, bool, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_array: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId, u32) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     type_table: ?*const fn (*anyopaque) records.TypeTable = null,
 };
 
@@ -996,6 +1020,7 @@ pub fn checkFile(
         .context = &checker,
         .resolve = ScalarChecker.resolveComputedField,
         .array_length = ScalarChecker.resolveArrayLength,
+        .resolve_named = ScalarChecker.resolveNamedType,
     };
     const record_types = records.checkTypesWithResolver(
         layout_allocator,
@@ -1366,6 +1391,40 @@ const ScalarChecker = struct {
         return std.math.cast(u32, value.integer);
     }
 
+    /// Resolve a type_named node that names no written declaration:
+    /// type-valued constants (computed aliases like `StringU64Map`) are
+    /// evaluated and their TypeId returned (and cached by the caller).
+    fn resolveNamedType(
+        context: *anyopaque,
+        layouts: *records.RecordLayouts,
+        node: Ast.NodeId,
+    ) records.RecordLayouts.LayoutError!?records.TypeId {
+        const self: *ScalarChecker = @ptrCast(@alignCast(context));
+        // Layout resolution runs before the resolver pass populates
+        // bindings, so look the name up in the resolver's globals directly.
+        const resolver = self.layout_resolver orelse return null;
+        const start = self.forest.mainToken(node);
+        const end = self.forest.tokenData(node);
+        const key = self.forest.scopedPath(start, end) orelse return null;
+        const binding = resolver.globals.lookupScoped(key) orelse return null;
+        if (!self.forest.isVisibleFrom(binding, self.forest.nodeModule(node))) return null;
+        if (self.forest.tag(binding) != .named_decl) return null;
+        const definition = self.forest.child(binding);
+        switch (self.forest.tag(definition)) {
+            .procedure, .struct_type, .enum_type => return null,
+            else => {},
+        }
+        const previous = self.active_layouts;
+        self.active_layouts = layouts;
+        defer self.active_layouts = previous;
+        const value = self.namedValue(binding, node) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidScalar => return error.InvalidComputedFieldType,
+        };
+        if (value != .type_value) return null;
+        return typeIdOf(value.type_value);
+    }
+
     fn resolveComputedField(
         context: *anyopaque,
         layouts: *records.RecordLayouts,
@@ -1478,12 +1537,13 @@ const ScalarChecker = struct {
             if ((try names.getOrPut(self.allocator, name)).found_existing)
                 return self.fail(name_node, .duplicate_computed_field_name);
             const id: records.TypeId = switch (arguments[index * 2 + 1].type_value) {
-                .boolean => .boolean,
-                .string => .string,
-                .integer => |kind| std.meta.stringToEnum(records.TypeId, @tagName(kind)).?,
-                .float => |kind| std.meta.stringToEnum(records.TypeId, @tagName(kind)).?,
-                .record => |record| record,
-                else => return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type),
+                .optional => |payload| blk: {
+                    const payload_id = typeIdOf(payload.scalar()) orelse
+                        return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type);
+                    break :blk try self.internOptional(call.arguments.at(index * 2 + 1), payload_id);
+                },
+                else => typeIdOf(arguments[index * 2 + 1].type_value) orelse
+                    return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type),
             };
             field.* = .{ .name = name, .type_id = id };
         }
@@ -1505,6 +1565,114 @@ const ScalarChecker = struct {
         };
         try self.computed_record_ids.put(self.allocator, .{ .constructor = node, .fields = saved_fields }, id);
         return id;
+    }
+
+    fn internSliceType(context: *anyopaque, node: Ast.NodeId, element: records.TypeId) Error!records.TypeId {
+        const self: *ScalarChecker = @ptrCast(@alignCast(context));
+        if (self.active_layouts) |layouts| {
+            return layouts.internSlice(element) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const failure = self.fail(node, .invalid_computed_field_type);
+                    self.diagnostic.record_error = err;
+                    return failure;
+                },
+            };
+        }
+        for (self.record_types.slice_elements, 0..) |candidate, index| {
+            if (candidate == element) return @fromBackingInt(records.slice_base + @as(u32, @intCast(index)));
+        }
+        // Semantic-phase fallback: append to the checker's table (the
+        // computed-record append pattern), so novel slices intern fine.
+        if (self.record_types.slice_elements.len >= records.array_base - records.slice_base)
+            return self.fail(node, .invalid_computed_field_type);
+        const grown = try self.constant_allocator.alloc(records.TypeId, self.record_types.slice_elements.len + 1);
+        @memcpy(grown[0..self.record_types.slice_elements.len], self.record_types.slice_elements);
+        grown[grown.len - 1] = element;
+        self.record_types.slice_elements = grown;
+        return @fromBackingInt(records.slice_base + @as(u32, @intCast(grown.len - 1)));
+    }
+
+    fn internPointerType(context: *anyopaque, node: Ast.NodeId, many: bool, pointee: records.TypeId) Error!records.TypeId {
+        const self: *ScalarChecker = @ptrCast(@alignCast(context));
+        const pointer: records.Pointer = .{ .kind = if (many) .many else .single, .pointee = pointee };
+        if (self.active_layouts) |layouts| {
+            return layouts.internPointer(pointer) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const failure = self.fail(node, .invalid_computed_field_type);
+                    self.diagnostic.record_error = err;
+                    return failure;
+                },
+            };
+        }
+        for (self.record_types.pointers, 0..) |candidate, index| {
+            if (std.meta.eql(candidate, pointer)) return @fromBackingInt(records.pointer_base + @as(u32, @intCast(index)));
+        }
+        if (self.record_types.pointers.len >= records.slice_base - records.pointer_base)
+            return self.fail(node, .invalid_computed_field_type);
+        const grown = try self.constant_allocator.alloc(records.Pointer, self.record_types.pointers.len + 1);
+        @memcpy(grown[0..self.record_types.pointers.len], self.record_types.pointers);
+        grown[grown.len - 1] = pointer;
+        self.record_types.pointers = grown;
+        return @fromBackingInt(records.pointer_base + @as(u32, @intCast(grown.len - 1)));
+    }
+
+    fn internArrayType(context: *anyopaque, node: Ast.NodeId, element: records.TypeId, len: u32) Error!records.TypeId {
+        const self: *ScalarChecker = @ptrCast(@alignCast(context));
+        const array_ty: records.ArrayType = .{ .element = element, .len = len };
+        if (self.active_layouts) |layouts| {
+            return layouts.internArray(array_ty) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const failure = self.fail(node, .invalid_computed_field_type);
+                    self.diagnostic.record_error = err;
+                    return failure;
+                },
+            };
+        }
+        for (self.record_types.arrays, 0..) |candidate, index| {
+            if (std.meta.eql(candidate.ty, array_ty)) return @fromBackingInt(records.array_base + @as(u32, @intCast(index)));
+        }
+        if (self.record_types.arrays.len >= records.wrapper_base - records.array_base)
+            return self.fail(node, .invalid_computed_field_type);
+        const slice_id = try internSliceType(context, node, element);
+        const grown = try self.constant_allocator.alloc(records.ArrayLayout, self.record_types.arrays.len + 1);
+        @memcpy(grown[0..self.record_types.arrays.len], self.record_types.arrays);
+        grown[grown.len - 1] = .{ .ty = array_ty, .slice = slice_id };
+        self.record_types.arrays = grown;
+        return @fromBackingInt(records.array_base + @as(u32, @intCast(grown.len - 1)));
+    }
+
+    fn internOptional(self: *ScalarChecker, node: Ast.NodeId, payload: records.TypeId) Error!records.TypeId {
+        const wrapped: records.WrappedType = .{ .kind = .optional, .payload = payload };
+        if (self.active_layouts) |layouts| {
+            return layouts.internWrapper(wrapped) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const failure = self.fail(node, .invalid_computed_field_type);
+                    self.diagnostic.record_error = err;
+                    return failure;
+                },
+            };
+        }
+        for (self.record_types.wrappers, 0..) |candidate, index| {
+            if (std.meta.eql(candidate.ty, wrapped)) return @fromBackingInt(records.wrapper_base + @as(u32, @intCast(index)));
+        }
+        if (self.record_types.wrappers.len > std.math.maxInt(u32) - records.wrapper_base)
+            return self.fail(node, .invalid_computed_field_type);
+        const grown = try self.constant_allocator.alloc(records.WrappedLayout, self.record_types.wrappers.len + 1);
+        @memcpy(grown[0..self.record_types.wrappers.len], self.record_types.wrappers);
+        grown[grown.len - 1] = records.layoutWrapperReady(self.target, self.record_types, wrapped) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const failure = self.fail(node, .invalid_computed_field_type);
+                self.diagnostic.record_error = err;
+                return failure;
+            },
+        };
+        self.record_types.wrappers = grown;
+        return @fromBackingInt(records.wrapper_base + @as(u32, @intCast(grown.len - 1)));
     }
 
     fn appendComputedRecord(self: *ScalarChecker, fields: []const records.FieldSpec) records.RecordLayouts.LayoutError!records.TypeId {
@@ -1835,7 +2003,7 @@ const ScalarChecker = struct {
                     if (self.forest.tokenTag(operator) != .equal and ty != .integer and ty != .float)
                         return self.fail(left, .expected_numeric);
                     switch (self.forest.tokenTag(operator)) {
-                        .ampersand_equal, .pipe_equal, .caret_equal, .angle_bracket_left_angle_bracket_left_equal, .angle_bracket_right_angle_bracket_right_equal => {
+                        .ampersand_equal, .pipe_equal, .caret_equal, .angle_bracket_left_angle_bracket_left_equal, .angle_bracket_right_angle_bracket_right_equal, .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal => {
                             if (ty != .integer) return self.fail(left, .expected_numeric);
                         },
                         else => {},
@@ -2013,6 +2181,59 @@ const ScalarChecker = struct {
         };
     }
 
+    fn checkRangeBound(self: *ScalarChecker, node: Ast.NodeId, ty: ScalarType, is_hi: bool) Error!void {
+        self.types[node.file][node.index] = ty;
+        const literal = if (self.forest.tag(node) == .pattern_negative_number) self.forest.child(node) else node;
+        const token = self.forest.mainToken(literal);
+        switch (self.forest.tokenTag(token)) {
+            .char_literal => {
+                const value = try self.characterValue(literal);
+                if (!integerFits(ty.integer, value)) return self.fail(node, .out_of_range);
+                self.constants.?[node.file][node.index] = .{ .integer = value };
+            },
+            .number_literal => {
+                const bits: u7 = switch (ty.integer) {
+                    .i8, .u8 => 8,
+                    .i16, .u16 => 16,
+                    .i32, .u32 => 32,
+                    .i64, .u64 => 64,
+                };
+                const signed = switch (ty.integer) {
+                    .i8, .i16, .i32, .i64 => true,
+                    else => false,
+                };
+                // Exclusive hi sentinel: max+1 (2^bits unsigned, 2^(bits-1)
+                // signed). The u64 sentinel 2^64 overflows decodeInteger's
+                // u64 magnitude, so retry as i128 for that spelling.
+                const sentinel_value: i128 = if (signed) @as(i128, 1) << (bits - 1) else @as(i128, 1) << bits;
+                const value = decodeInteger(self.spelling(literal), self.forest.tag(node) == .pattern_negative_number) catch |err| blk: {
+                    if (err == error.OutOfRange and is_hi and !signed and self.forest.tag(node) != .pattern_negative_number) {
+                        var buf: [64]u8 = undefined;
+                        var out_len: usize = 0;
+                        for (self.spelling(literal)) |ch| {
+                            if (ch == '_') continue;
+                            if (out_len >= buf.len) return self.fail(node, .out_of_range);
+                            buf[out_len] = ch;
+                            out_len += 1;
+                        }
+                        const wide = std.fmt.parseInt(i128, buf[0..out_len], 10) catch
+                            return self.fail(node, .out_of_range);
+                        if (wide == sentinel_value) break :blk wide;
+                    }
+                    return self.fail(node, switch (err) {
+                        error.OutOfRange => .out_of_range,
+                        error.InvalidInteger => .invalid_integer,
+                    });
+                };
+                if (!integerFits(ty.integer, value)) {
+                    if (!(is_hi and value == sentinel_value)) return self.fail(node, .out_of_range);
+                }
+                self.constants.?[node.file][node.index] = .{ .integer = value };
+            },
+            else => return self.fail(node, .expected_integer),
+        }
+    }
+
     fn checkPattern(self: *ScalarChecker, node: Ast.NodeId, ty: ScalarType) Error!void {
         const tag = self.forest.tag(node);
         self.types[node.file][node.index] = ty;
@@ -2040,8 +2261,10 @@ const ScalarChecker = struct {
             .pattern_range => {
                 if (ty != .integer) return self.fail(node, .expected_integer);
                 const lo_node, const hi_node = self.forest.pair(node);
-                try self.checkPattern(lo_node, ty);
-                try self.checkPattern(hi_node, ty);
+                // Bounds use the scrutinee type, except an exclusive hi
+                // bound may be exactly max+1 (full-range sentinel).
+                try self.checkRangeBound(lo_node, ty, false);
+                try self.checkRangeBound(hi_node, ty, true);
                 const lo = self.constants.?[lo_node.file][lo_node.index].?.integer;
                 const hi = self.constants.?[hi_node.file][hi_node.index].?.integer;
                 if (lo >= hi) return self.fail(node, .invalid_range_pattern);
@@ -2184,6 +2407,55 @@ const ScalarChecker = struct {
                         .i32, .u32 => 32,
                         .i64, .u64 => 64,
                     };
+                    // Single-column interval coverage: literal/range rows
+                    // whose union spans the whole type range are exhaustive
+                    // without a wildcard (multi-column matrices keep the
+                    // conservative constructor-by-constructor check below).
+                    if (columns.len == 1) {
+                        const signed = switch (kind) {
+                            .i8, .i16, .i32, .i64 => true,
+                            else => false,
+                        };
+                        const lo_bound: i128 = if (signed) -(@as(i128, 1) << (bits - 1)) else 0;
+                        const hi_bound: i128 = if (signed)
+                            (@as(i128, 1) << (bits - 1))
+                        else
+                            @as(i128, 1) << bits;
+                        const Interval = struct { lo: i128, hi: i128 };
+                        var intervals: std.ArrayList(Interval) = .empty;
+                        defer intervals.deinit(self.checker.allocator);
+                        for (0..matrix.rows) |index| {
+                            const row_pattern = matrix.cells[index * columns.len];
+                            if (row_pattern == null) continue; // wildcard handled above
+                            const pattern = row_pattern.?;
+                            if (self.checker.forest.tag(pattern) == .pattern_range) {
+                                const lo_node, const hi_node = self.checker.forest.pair(pattern);
+                                try intervals.append(self.checker.allocator, .{
+                                    .lo = self.checker.constants.?[lo_node.file][lo_node.index].?.integer,
+                                    .hi = self.checker.constants.?[hi_node.file][hi_node.index].?.integer,
+                                });
+                            } else {
+                                const value = self.checker.constants.?[pattern.file][pattern.index].?.integer;
+                                try intervals.append(self.checker.allocator, .{ .lo = value, .hi = value + 1 });
+                            }
+                        }
+                        std.mem.sort(Interval, intervals.items, {}, struct {
+                            fn lessThan(_: void, a: Interval, b: Interval) bool {
+                                return a.lo < b.lo;
+                            }
+                        }.lessThan);
+                        var covered_to = lo_bound;
+                        var full = true;
+                        for (intervals.items) |interval| {
+                            if (interval.lo > covered_to) {
+                                full = false;
+                                break;
+                            }
+                            if (interval.hi > covered_to) covered_to = interval.hi;
+                            if (covered_to >= hi_bound) break;
+                        }
+                        if (full and covered_to >= hi_bound) return true;
+                    }
                     const cardinality = @as(u128, 1) << bits;
                     if (matrix.rows < cardinality) return false;
                     const allocator = self.checker.allocator;
@@ -2306,7 +2578,7 @@ const ScalarChecker = struct {
                 const pointer = self.record_types.pointer(@backingInt(base.pointer)).?;
                 break :blk fieldType(self.record_types, pointer.pointee);
             },
-            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => (try self.concreteType(self.forest.pair(node)[0])) orelse try self.concreteType(self.forest.pair(node)[1]),
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .wrapping_add, .wrapping_sub, .wrapping_mul => (try self.concreteType(self.forest.pair(node)[0])) orelse try self.concreteType(self.forest.pair(node)[1]),
             .shift_left, .shift_right => try self.concreteType(self.forest.pair(node)[0]),
             .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_not, .logical_and, .logical_or => .boolean,
             .try_expr => if (try self.concreteType(self.forest.child(node))) |ty| ty.success() else null,
@@ -2511,7 +2783,11 @@ const ScalarChecker = struct {
             _ = try self.checkExpr(site.arguments.at(0), .string);
             return .{ .integer = .u64 };
         }
-        if (self.isUnboundName(site.callee, "optional_type")) {
+        if (self.isUnboundName(site.callee, "optional_type") or
+            self.isUnboundName(site.callee, "slice_type") or
+            self.isUnboundName(site.callee, "pointer_type") or
+            self.isUnboundName(site.callee, "many_pointer_type"))
+        {
             if (!self.allow_type_values) return self.fail(node, .compile_time_type_required);
             if (site.arguments.len() != 1) {
                 const err = self.fail(node, .argument_count);
@@ -2519,6 +2795,18 @@ const ScalarChecker = struct {
                 return err;
             }
             _ = try self.checkExpr(site.arguments.at(0), .meta_type);
+            return .meta_type;
+        }
+        if (self.isUnboundName(site.callee, "array_type")) {
+            if (!self.allow_type_values) return self.fail(node, .compile_time_type_required);
+            if (site.arguments.len() != 2) {
+                const err = self.fail(node, .argument_count);
+                self.diagnostic.argument_counts = .{ .expected = 2, .actual = site.arguments.len() };
+                return err;
+            }
+            _ = try self.checkExpr(site.arguments.at(0), .meta_type);
+            const count_type = try self.checkExpr(site.arguments.at(1), null);
+            if (count_type != .integer) return self.fail(site.arguments.at(1), .expected_integer);
             return .meta_type;
         }
         if (self.isUnboundName(site.callee, "fail")) {
@@ -2726,6 +3014,9 @@ const ScalarChecker = struct {
             .prepare = prepareProcedure,
             .layout_size = computedLayoutSize,
             .construct_record = constructRecord,
+            .intern_slice = internSliceType,
+            .intern_pointer = internPointerType,
+            .intern_array = internArrayType,
             .type_table = currentTypeTable,
         }) catch |err| switch (err) {
             error.InvalidScalar => return error.InvalidScalar,
@@ -2813,6 +3104,16 @@ const ScalarChecker = struct {
                 };
                 if (overflow != 0) return self.fail(node, .constant_overflow);
                 return value;
+            },
+            .wrapping_add, .wrapping_sub, .wrapping_mul => {
+                const left = try self.untypedInteger(self.forest.pair(node)[0]) orelse return null;
+                const right = try self.untypedInteger(self.forest.pair(node)[1]) orelse return null;
+                return switch (tag) {
+                    .wrapping_add => left +% right,
+                    .wrapping_sub => left -% right,
+                    .wrapping_mul => left *% right,
+                    else => unreachable,
+                };
             },
             else => return null,
         }
@@ -3088,7 +3389,7 @@ const ScalarChecker = struct {
                 if (operand != .integer) return self.fail(node, .expected_numeric);
                 break :blk operand;
             },
-            .bit_and, .bit_or, .bit_xor => blk: {
+            .bit_and, .bit_or, .bit_xor, .wrapping_add, .wrapping_sub, .wrapping_mul => blk: {
                 const operand_type = (try self.concreteType(node)) orelse expected orelse default_integer;
                 if (operand_type != .integer) return self.fail(node, .expected_numeric);
                 _ = try self.checkExpr(self.forest.pair(node)[0], operand_type);

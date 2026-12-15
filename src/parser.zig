@@ -812,7 +812,10 @@ pub const Parser = struct {
             .angle_bracket_right_angle_bracket_right => .{ .tag = .shift_right, .precedence = 45 },
             .plus => .{ .tag = .add, .precedence = 50 },
             .minus => .{ .tag = .sub, .precedence = 50 },
+            .plus_percent => .{ .tag = .wrapping_add, .precedence = 50 },
+            .minus_percent => .{ .tag = .wrapping_sub, .precedence = 50 },
             .asterisk => .{ .tag = .mul, .precedence = 60 },
+            .asterisk_percent => .{ .tag = .wrapping_mul, .precedence = 60 },
             .slash => .{ .tag = .div, .precedence = 60 },
             .percent => .{ .tag = .mod, .precedence = 60 },
             else => null,
@@ -1145,7 +1148,7 @@ fn isPostfixNode(tag: Node.Tag) bool {
 
 fn isAssignmentTag(tag: tokenizer.Token.Tag) bool {
     return switch (tag) {
-        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .ampersand_equal, .pipe_equal, .caret_equal, .angle_bracket_left_angle_bracket_left_equal, .angle_bracket_right_angle_bracket_right_equal => true,
+        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .ampersand_equal, .pipe_equal, .caret_equal, .angle_bracket_left_angle_bracket_left_equal, .angle_bracket_right_angle_bracket_right_equal, .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal => true,
         else => false,
     };
 }

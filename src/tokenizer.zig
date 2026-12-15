@@ -76,6 +76,12 @@ pub const Token = struct {
         minus_equal, // -=
         asterisk_equal, // *=
         slash_equal, // /=
+        plus_percent, // +%
+        minus_percent, // -%
+        asterisk_percent, // *%
+        plus_percent_equal, // +%=
+        minus_percent_equal, // -=%
+        asterisk_percent_equal, // *%=
         ampersand_equal, // &=
         pipe_equal, // |=
         caret_equal, // ^=
@@ -572,6 +578,15 @@ pub const Tokenizer = struct {
                         token.tag = .minus_angle_bracket_right;
                         self.byte_offset += 1;
                     },
+                    '%' => {
+                        self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .minus_percent_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .minus_percent;
+                        }
+                    },
                     else => token.tag = .minus,
                 }
             },
@@ -583,6 +598,15 @@ pub const Tokenizer = struct {
                         token.tag = .plus_equal;
                         self.byte_offset += 1;
                     },
+                    '%' => {
+                        self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .plus_percent_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .plus_percent;
+                        }
+                    },
                     else => token.tag = .plus,
                 }
             },
@@ -593,6 +617,15 @@ pub const Tokenizer = struct {
                     '=' => {
                         token.tag = .asterisk_equal;
                         self.byte_offset += 1;
+                    },
+                    '%' => {
+                        self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .asterisk_percent_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .asterisk_percent;
+                        }
                     },
                     else => token.tag = .asterisk,
                 }
@@ -930,6 +963,9 @@ test "tokenizer: Kō operators have exact spans" {
         .{ .source = ">>", .expected = &.{.{ .tag = .angle_bracket_right_angle_bracket_right, .start = 0, .end = 2 }} },
         .{ .source = "<<=", .expected = &.{.{ .tag = .angle_bracket_left_angle_bracket_left_equal, .start = 0, .end = 3 }} },
         .{ .source = ">>=", .expected = &.{.{ .tag = .angle_bracket_right_angle_bracket_right_equal, .start = 0, .end = 3 }} },
+        .{ .source = "+%", .expected = &.{.{ .tag = .plus_percent, .start = 0, .end = 2 }} },
+        .{ .source = "+%=", .expected = &.{.{ .tag = .plus_percent_equal, .start = 0, .end = 3 }} },
+        .{ .source = "*%", .expected = &.{.{ .tag = .asterisk_percent, .start = 0, .end = 2 }} },
     };
 
     for (cases) |case| {

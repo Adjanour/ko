@@ -109,12 +109,59 @@ const ReadyLayouts = struct {
 
     fn fieldLayout(self: ReadyLayouts, id: TypeId) RecordLayouts.LayoutError!Layout {
         if (@backingInt(id) < @backingInt(TypeId.record)) return self.target.primitive(id);
+        if (id == .unit) return .{ .size = 0, .alignment = 1 };
         if (id == .string)
             return .{ .size = 2 * @as(usize, self.target.pointer_size), .alignment = self.target.pointer_alignment };
-        const descriptor = self.types.record(id) orelse return error.UnsupportedFieldType;
-        return .{ .size = descriptor.size, .alignment = descriptor.alignment };
+        if (self.types.record(id)) |descriptor|
+            return .{ .size = descriptor.size, .alignment = descriptor.alignment };
+        if (self.types.enumeration(id)) |layout|
+            return .{ .size = layout.size, .alignment = layout.alignment };
+        if (self.types.pointer(@backingInt(id)) != null)
+            return .{ .size = self.target.pointer_size, .alignment = self.target.pointer_alignment };
+        if (self.types.sliceElement(id) != null)
+            return .{ .size = 2 * @as(usize, self.target.pointer_size), .alignment = self.target.pointer_alignment };
+        if (self.types.array(id)) |layout| {
+            if (layout.layout.alignment != 0) return layout.layout;
+            // Fallback-appended arrays may carry a zero layout: derive it.
+            const element_layout = try self.fieldLayout(layout.ty.element);
+            const size = std.math.mul(usize, element_layout.size, layout.ty.len) catch return error.RecordLayoutOverflow;
+            return .{ .size = size, .alignment = element_layout.alignment };
+        }
+        const raw = @backingInt(id);
+        if (raw >= wrapper_base) {
+            const index = raw - wrapper_base;
+            if (index < self.types.wrappers.len) {
+                const wrapped = self.types.wrappers[index];
+                if (wrapped.size != 0 or wrapped.alignment != 0)
+                    return .{ .size = wrapped.size, .alignment = wrapped.alignment };
+                // Not yet laid out in this table: compute from payload.
+                const payload_layout = try self.fieldLayout(wrapped.ty.payload);
+                const compare_layout = try self.fieldLayout(if (wrapped.ty.kind == .fallible) .string else wrapped.ty.payload);
+                const content_size = @max(payload_layout.size, compare_layout.size);
+                const end = try alignSize(wrapped.payload_offset + content_size, @max(payload_layout.alignment, compare_layout.alignment));
+                return .{ .size = end, .alignment = @max(payload_layout.alignment, compare_layout.alignment) };
+            }
+        }
+        return error.UnsupportedFieldType;
     }
 };
+
+/// Compute a wrapper's layout against a finished type table (mirrors
+/// RecordLayouts.layoutOf's lazy computation), for wrappers appended
+/// after the layout pass (computed-record fallback interning).
+pub fn layoutWrapperReady(target: TargetLayout, types: TypeTable, wrapped: WrappedType) RecordLayouts.LayoutError!WrappedLayout {
+    const ready: ReadyLayouts = .{ .target = target, .types = types };
+    var payload = try ready.fieldLayout(wrapped.payload);
+    if (wrapped.kind == .fallible) {
+        const failure = try ready.fieldLayout(.string);
+        payload.size = @max(payload.size, failure.size);
+        payload.alignment = @max(payload.alignment, failure.alignment);
+    }
+    const offset = try alignSize(1, payload.alignment);
+    const end = std.math.add(usize, offset, payload.size) catch return error.RecordLayoutOverflow;
+    const size = try alignSize(end, payload.alignment);
+    return .{ .ty = wrapped, .size = size, .alignment = payload.alignment, .payload_offset = offset };
+}
 
 fn layoutComputedFields(
     allocator: std.mem.Allocator,
@@ -263,6 +310,9 @@ pub const FieldTypeResolver = struct {
     context: *anyopaque,
     resolve: *const fn (*anyopaque, *RecordLayouts, Ast.NodeId) RecordLayouts.LayoutError!TypeId,
     array_length: *const fn (*anyopaque, *RecordLayouts, Ast.NodeId) RecordLayouts.LayoutError!u32,
+    /// Resolve a named type that isn't a written record/enum declaration
+    /// (e.g. a computed-record alias) to its TypeId, if it denotes one.
+    resolve_named: ?*const fn (*anyopaque, *RecordLayouts, Ast.NodeId) RecordLayouts.LayoutError!?TypeId = null,
 };
 
 pub fn checkTypesWithResolver(
@@ -420,14 +470,33 @@ pub const RecordLayouts = struct {
                 const key = forest.scopedPath(start, end) orelse return error.UnknownFieldType;
                 if (self.names.get(key)) |id| {
                     const raw = @backingInt(id);
-                    const declaration = if (raw >= enum_base)
-                        self.enum_declarations[raw - enum_base]
-                    else
-                        self.declarations[raw - @backingInt(TypeId.record)];
-                    if (!forest.isVisibleFrom(declaration, forest.nodeModule(node))) return error.PrivateFieldType;
+                    // Written declarations get a visibility check; computed
+                    // records (ids past the written range, cached by the
+                    // resolver callback) were already visibility-checked.
+                    if (raw >= enum_base) {
+                        if (raw - enum_base < self.enum_declarations.len) {
+                            const declaration = self.enum_declarations[raw - enum_base];
+                            if (!forest.isVisibleFrom(declaration, forest.nodeModule(node))) return error.PrivateFieldType;
+                        }
+                    } else if (raw - @backingInt(TypeId.record) < self.declarations.len) {
+                        const declaration = self.declarations[raw - @backingInt(TypeId.record)];
+                        if (!forest.isVisibleFrom(declaration, forest.nodeModule(node))) return error.PrivateFieldType;
+                    }
                     return id;
                 }
-                if (end.index == start.index + 1) return primitiveId(key.name) orelse error.UnknownFieldType;
+                if (end.index == start.index + 1) {
+                    if (primitiveId(key.name)) |id| return id;
+                }
+                // Computed-record aliases (and other type-valued constants)
+                // are not written declarations: ask the resolver, cache.
+                if (self.field_type_resolver) |resolver| {
+                    if (resolver.resolve_named) |resolve_named| {
+                        if (try resolve_named(resolver.context, self, node)) |id| {
+                            try self.names.put(self.allocator, key, id);
+                            return id;
+                        }
+                    }
+                }
                 return error.UnknownFieldType;
             },
             .type_pointer, .type_many_pointer => {
@@ -505,7 +574,28 @@ pub const RecordLayouts = struct {
         return self.layoutOf(id, 0);
     }
 
-    fn internSlice(self: *RecordLayouts, element: TypeId) LayoutError!TypeId {
+    pub fn internPointer(self: *RecordLayouts, pointer: Pointer) LayoutError!TypeId {
+        if (self.pointer_ids.get(pointer)) |existing| return existing;
+        const index = self.pointers.items.len;
+        if (index >= slice_base - pointer_base) return error.TooManyTypes;
+        const id: TypeId = @fromBackingInt(@as(u32, @intCast(index)) + pointer_base);
+        try self.pointers.append(self.allocator, pointer);
+        try self.pointer_ids.put(self.allocator, pointer, id);
+        return id;
+    }
+
+    pub fn internArray(self: *RecordLayouts, ty: ArrayType) LayoutError!TypeId {
+        if (self.array_ids.get(ty)) |existing| return existing;
+        const index = self.arrays.items.len;
+        if (index >= wrapper_base - array_base) return error.TooManyTypes;
+        const id: TypeId = @fromBackingInt(array_base + @as(u32, @intCast(index)));
+        const slice = try self.internSlice(ty.element);
+        try self.arrays.append(self.allocator, .{ .ty = ty, .slice = slice });
+        try self.array_ids.put(self.allocator, ty, id);
+        return id;
+    }
+
+    pub fn internSlice(self: *RecordLayouts, element: TypeId) LayoutError!TypeId {
         if (self.slice_ids.get(element)) |existing| return existing;
         const index = self.slices.items.len;
         if (index >= array_base - slice_base) return error.TooManyTypes;

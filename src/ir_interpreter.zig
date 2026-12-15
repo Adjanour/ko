@@ -38,6 +38,9 @@ pub const CompileTimeServices = struct {
     context: *anyopaque,
     layout_size: ?*const fn (*anyopaque, []const u8, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!usize = null,
     construct_record: ?*const fn (*anyopaque, Ast.NodeId, []const Value) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_slice: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_pointer: ?*const fn (*anyopaque, Ast.NodeId, bool, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    intern_array: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId, u32) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
 };
 
 pub const Options = struct {
@@ -369,6 +372,35 @@ const Activation = struct {
                 const inner = payload.type_value.primitive() orelse return error.InvalidTypeConstruction;
                 break :blk .{ .type_value = .{ .optional = inner } };
             },
+            .slice_type => |op| blk: {
+                const payload = value[op.operand];
+                if (payload != .type_value) return error.InvalidIr;
+                const elem = sema.typeIdOf(payload.type_value) orelse return error.InvalidTypeConstruction;
+                const services = self.runner.options.compile_time orelse return error.CompileTimeProcedure;
+                const intern = services.intern_slice orelse return error.CompileTimeProcedure;
+                break :blk .{ .type_value = .{ .slice = try intern(services.context, op.site, elem) } };
+            },
+            .pointer_type, .many_pointer_type => |op| blk: {
+                const payload = value[op.operand];
+                if (payload != .type_value) return error.InvalidIr;
+                const elem = sema.typeIdOf(payload.type_value) orelse return error.InvalidTypeConstruction;
+                const services = self.runner.options.compile_time orelse return error.CompileTimeProcedure;
+                const intern = services.intern_pointer orelse return error.CompileTimeProcedure;
+                const many = instruction.operation == .many_pointer_type;
+                const type_id = try intern(services.context, op.site, many, elem);
+                break :blk .{ .type_value = if (many) .{ .many_pointer = type_id } else .{ .pointer = type_id } };
+            },
+            .array_type => |op| blk: {
+                const payload = value[op.elem];
+                if (payload != .type_value) return error.InvalidIr;
+                const elem = sema.typeIdOf(payload.type_value) orelse return error.InvalidTypeConstruction;
+                const len_value = value[op.len];
+                if (len_value != .integer or len_value.integer < 0) return error.InvalidTypeConstruction;
+                const len = std.math.cast(u32, len_value.integer) orelse return error.InvalidTypeConstruction;
+                const services = self.runner.options.compile_time orelse return error.CompileTimeProcedure;
+                const intern = services.intern_array orelse return error.CompileTimeProcedure;
+                break :blk .{ .type_value = .{ .array = try intern(services.context, op.site, elem, len) } };
+            },
             .layout_size => |op| blk: {
                 const services = self.runner.options.compile_time orelse return error.CompileTimeProcedure;
                 const query = services.layout_size orelse return error.CompileTimeProcedure;
@@ -558,6 +590,9 @@ const Activation = struct {
             .bit_xor => |operands| try numeric(.bit_xor, instruction.ty, value[operands[0]], value[operands[1]]),
             .shift_left => |operands| try numeric(.shift_left, instruction.ty, value[operands[0]], value[operands[1]]),
             .shift_right => |operands| try numeric(.shift_right, instruction.ty, value[operands[0]], value[operands[1]]),
+            .wrapping_add => |operands| try numeric(.wrapping_add, instruction.ty, value[operands[0]], value[operands[1]]),
+            .wrapping_sub => |operands| try numeric(.wrapping_sub, instruction.ty, value[operands[0]], value[operands[1]]),
+            .wrapping_mul => |operands| try numeric(.wrapping_mul, instruction.ty, value[operands[0]], value[operands[1]]),
             .call => |call_op| try self.executeCall(instruction, call_op),
         };
     }
@@ -668,7 +703,7 @@ fn lengthOf(base: Value) RunError!i128 {
     };
 }
 
-const BinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, less_than, greater_than, less_or_equal, greater_or_equal };
+const BinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, wrapping_add, wrapping_sub, wrapping_mul, less_than, greater_than, less_or_equal, greater_or_equal };
 
 fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunError!Value {
     if (ty == .float) {
@@ -679,7 +714,7 @@ fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunErro
             .less_or_equal => .{ .boolean = a.float <= b.float },
             .greater_or_equal => .{ .boolean = a.float >= b.float },
             .add, .sub, .mul, .div => .{ .float = floatBinary(operation, ty.float, a.float, b.float) },
-            .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => unreachable,
+            .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul => unreachable,
         };
     }
     if (ty != .integer) return error.InvalidIr;
@@ -715,6 +750,9 @@ fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunErro
             const count: u7 = @intCast(right);
             break :blk .{ if (operation == .shift_left) left << count else left >> count, 0 };
         },
+        .wrapping_add => .{ interpreter.wrapInteger(ty, left +% right), 0 },
+        .wrapping_sub => .{ interpreter.wrapInteger(ty, left -% right), 0 },
+        .wrapping_mul => .{ interpreter.wrapInteger(ty, left *% right), 0 },
         else => unreachable,
     };
     if (raw[1] != 0 or !sema.integerFits(ty.integer, raw[0])) return error.IntegerOverflow;

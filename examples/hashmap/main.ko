@@ -1,13 +1,13 @@
 // Generic hash table by explicit instantiation (docs/EXPERIMENTS.md,
 // Experiment 2; docs/DESIGN_DECISIONS.md D1 Model B).
 //
-// There is no HashMapOf(K, V) computed type: Kō has no slice_type(T)
-// constructor for record_type_of, and computed records receive no
-// checked-type event. Instead, `generate_map` below is an ordinary
-// compile-time procedure: call it from a comptime block with concrete
-// type names and it emits the map struct plus init/get/insert/grow
-// procedures specialized for that pair. Two instantiations are generated
-// here (string->u64 and u64->string) to prove the mechanism is generic.
+// HashMapOf(K, V) is a computed record built with slice_type(K)/
+// slice_type(V) (type constructors). Computed records receive no
+// checked-type event, so no handler can specialize their methods;
+// instead `generate_map` below is an ordinary compile-time procedure:
+// call it from a comptime block with concrete type names and it emits
+// init/get/insert/grow procedures specialized for that pair. Two
+// instantiations are generated here (string->u64 and u64->string).
 //
 // The table is open-addressing with linear probing, power-of-two capacity
 // (mask indexing; see hash helpers below).
@@ -15,6 +15,14 @@
 //
 //   ko run examples/hashmap/main.ko
 //   ko build --native-x86=hashmap examples/hashmap/main.ko
+
+HashMapOf :: (K: type, V: type) -> type {
+    return record_type_of("keys", slice_type(K), "vals", slice_type(V), "used", slice_type(bool), "count", u64, "cap", u64);
+}
+
+StringU64Map :: HashMapOf(string, u64);
+
+U64StringMap :: HashMapOf(u64, string);
 
 main :: () -> u64 {
     cities := string_u64_map_init();
@@ -49,24 +57,22 @@ main :: () -> u64 {
 
 // --- runtime helpers used by the generated code ---------------------------
 
-// Hashes stay in checked u64 range by reducing modulo a prime each step
-// (Kō arithmetic is checked; there is no wrapping multiply). FNV-1a fold
-// for strings, splitmix-style finalizer (mod prime) for integers.
+// FNV-1a fold for strings, splitmix64 finalizer for integers, using
+// wrapping arithmetic (explicit +%/*% — checked ops would trap).
 hash_string :: (s: string) -> u64 {
-    h: u64 = 2166136261;
+    h: u64 = 1469598103934665603;
     for i in 0..s.len {
-        h = ((h ^ u64(s[i])) * 131) % 1000000007;
+        h ^= u64(s[i]);
+        h *%= 1099511628211;
     }
     return h;
 }
 
 hash_u64 :: (x: u64) -> u64 {
-    z := x % 1000000007;
-    z ^= z >> 16;
-    z = (z * 1315423911) % 1000000007;
-    z ^= z >> 13;
-    z = (z * 2654435761) % 1000000007;
-    return z;
+    z := x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
 }
 
 code_name :: (i: u64) -> string {
@@ -189,12 +195,6 @@ generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: stri
         return;
     }
     b := h_init();
-    h_write(&b, type_name);
-    h_write(&b, " :: struct { keys: []");
-    h_write(&b, key_ty);
-    h_write(&b, ", vals: []");
-    h_write(&b, val_ty);
-    h_write(&b, ", used: []bool, count: u64, cap: u64 }\n");
     // init
     h_write(&b, prefix);
     h_write(&b, "_init :: () -> ");

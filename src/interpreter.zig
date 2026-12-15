@@ -419,6 +419,9 @@ fn evaluateConstantWithHostAndBudget(
                 .context = preparation.context,
                 .layout_size = preparation.layout_size,
                 .construct_record = preparation.construct_record,
+                .intern_slice = preparation.intern_slice,
+                .intern_pointer = preparation.intern_pointer,
+                .intern_array = preparation.intern_array,
             },
         });
         if (result) |completed| {
@@ -875,6 +878,9 @@ const Frame = struct {
                         .caret_equal => .bit_xor,
                         .angle_bracket_left_angle_bracket_left_equal => .shift_left,
                         .angle_bracket_right_angle_bracket_right_equal => .shift_right,
+                        .plus_percent_equal => .wrapping_add,
+                        .minus_percent_equal => .wrapping_sub,
+                        .asterisk_percent_equal => .wrapping_mul,
                         else => unreachable,
                     };
                     break :blk try arithmetic(operation, program.checked.typeOf(left).?, old, rhs);
@@ -1021,6 +1027,29 @@ const Frame = struct {
                         const payload = argument.type_value.primitive() orelse return error.InvalidTypeConstruction;
                         return .{ .type_value = .{ .optional = payload } };
                     }
+                    if (std.mem.eql(u8, name, "slice_type")) {
+                        const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                        const intern = preparation.intern_slice orelse return error.CompileTimeProcedure;
+                        const elem = sema.typeIdOf(argument.type_value) orelse return error.InvalidTypeConstruction;
+                        return .{ .type_value = .{ .slice = try intern(preparation.context, node, elem) } };
+                    }
+                    if (std.mem.eql(u8, name, "pointer_type") or std.mem.eql(u8, name, "many_pointer_type")) {
+                        const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                        const intern = preparation.intern_pointer orelse return error.CompileTimeProcedure;
+                        const elem = sema.typeIdOf(argument.type_value) orelse return error.InvalidTypeConstruction;
+                        const many = std.mem.eql(u8, name, "many_pointer_type");
+                        const id = try intern(preparation.context, node, many, elem);
+                        return .{ .type_value = if (many) .{ .many_pointer = id } else .{ .pointer = id } };
+                    }
+                    if (std.mem.eql(u8, name, "array_type")) {
+                        const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                        const intern = preparation.intern_array orelse return error.CompileTimeProcedure;
+                        const elem = sema.typeIdOf(argument.type_value) orelse return error.InvalidTypeConstruction;
+                        const len_value = try self.eval(site.arguments.at(1));
+                        if (len_value != .integer or len_value.integer < 0) return error.InvalidTypeConstruction;
+                        const len = std.math.cast(u32, len_value.integer) orelse return error.InvalidTypeConstruction;
+                        return .{ .type_value = .{ .array = try intern(preparation.context, node, elem, len) } };
+                    }
                     if (std.mem.eql(u8, name, "fail"))
                         return .{ .failure_message = argument.string };
                     return convertNumeric(program.checked.typeOf(node).?, argument);
@@ -1078,7 +1107,7 @@ const Frame = struct {
                 const same = left.eql(right);
                 return .{ .boolean = if (tag == .equal) same else !same };
             },
-            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul, .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
                 const left_node, const right_node = program.forest.pair(node);
                 const left = try self.eval(left_node);
                 const right = try self.eval(right_node);
@@ -1323,6 +1352,9 @@ fn arithmetic(tag: Ast.Node.Tag, ty: sema.ScalarType, a: Value, b: Value) RunErr
         .bit_and => .{ left & right, 0 },
         .bit_or => .{ left | right, 0 },
         .bit_xor => .{ left ^ right, 0 },
+        .wrapping_add => .{ wrapInteger(ty, left +% right), 0 },
+        .wrapping_sub => .{ wrapInteger(ty, left -% right), 0 },
+        .wrapping_mul => .{ wrapInteger(ty, left *% right), 0 },
         .shift_left, .shift_right => blk: {
             const bits = integerBits(ty);
             if (right < 0 or right >= bits) return error.IntegerOverflow;
@@ -1337,6 +1369,21 @@ fn arithmetic(tag: Ast.Node.Tag, ty: sema.ScalarType, a: Value, b: Value) RunErr
     };
     if (raw[1] != 0 or !sema.integerFits(ty.integer, raw[0])) return error.IntegerOverflow;
     return .{ .integer = raw[0] };
+}
+
+/// Wrap a value into the canonical i128 representation of integer type
+/// `ty` (modulo 2^width, reinterpreted signed for signed types).
+pub fn wrapInteger(ty: sema.ScalarType, value: i128) i128 {
+    const bits = integerBits(ty);
+    const masked = value & ((@as(i128, 1) << bits) - 1);
+    const signed = switch (ty.integer) {
+        .i8, .i16, .i32, .i64 => true,
+        else => false,
+    };
+    if (signed and masked >= (@as(i128, 1) << (bits - 1))) {
+        return masked - (@as(i128, 1) << bits);
+    }
+    return masked;
 }
 
 /// Bit width of an integer ScalarType (for shift-count validation).

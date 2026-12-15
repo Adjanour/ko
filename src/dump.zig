@@ -103,6 +103,10 @@ fn writeOperation(writer: *std.Io.Writer, body: ir.Procedure, op: ir.Instruction
             try scalarType(writer, ty);
         },
         .optional_type => |operand| try writer.print("optional_type v{d}", .{operand}),
+        .slice_type => |ctor| try writer.print("slice_type v{d}", .{ctor.operand}),
+        .pointer_type => |ctor| try writer.print("pointer_type v{d}", .{ctor.operand}),
+        .many_pointer_type => |ctor| try writer.print("many_pointer_type v{d}", .{ctor.operand}),
+        .array_type => |ctor| try writer.print("array_type v{d}, v{d}", .{ ctor.elem, ctor.len }),
         .bytes_to_string => |operand| try writer.print("bytes_to_string v{d}", .{operand}),
         .trim => |operand| try writer.print("trim v{d}", .{operand}),
         .lowercase => |operand| try writer.print("lowercase v{d}", .{operand}),
@@ -183,7 +187,7 @@ fn writeOperation(writer: *std.Io.Writer, body: ir.Procedure, op: ir.Instruction
             }
             try writer.writeByte(')');
         },
-        .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => |values| try writer.print(
+        .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .wrapping_add, .wrapping_sub, .wrapping_mul => |values| try writer.print(
             "{s} v{d}, v{d}",
             .{ @tagName(op), values[0], values[1] },
         ),

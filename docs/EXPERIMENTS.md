@@ -119,12 +119,13 @@ metaprogramming is not an escape hatch from the safety guarantees.
   run there) — the serializer now qualifies cross-module calls and
   `compile_error`s when the target module isn't imported (F6/F8 case in
   the case table above now passes with `geo.Address`).
-- **F9 (missing primitives, circumvented by design).** No
-  `slice_type`/`pointer_type`/`array_type` constructors, and computed
-  records get no declaration event — `HashMapOf(K, V)` computed types
-  remain impossible. Explicit instantiation (Model B, DESIGN_DECISIONS
-  D1) is the adopted route for construction-style generics and needs
-  neither.
+- **F9 (missing primitives, resolved).** `slice_type`/`pointer_type`/
+  `many_pointer_type`/`array_type` constructors implemented (layout/table
+  interning, computed records accept composite fields, computed aliases
+  resolve in annotations via a resolver callback). `HashMapOf(K, V)` now
+  exists as a computed type; procedures still come from explicit
+  instantiation (Model B, DESIGN_DECISIONS D1) since computed records get
+  no checked-type event.
 - **F13 (missing primitive, resolved for bitwise; wrapping still open).**
   Kō had no bitwise operators and no wrapping arithmetic. Bitwise
   operators (`& | ^ ~ << >>` + compounds) were added end-to-end (tokenizer,

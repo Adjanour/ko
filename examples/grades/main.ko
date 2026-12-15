@@ -2,7 +2,8 @@
 //
 // Idioms on display: records passed and returned by value, a closed enum
 // for the grade itself (no magic numbers, no strings), `match` used as a
-// value-producing expression, and `else if` chains for threshold logic.
+// value-producing expression, and range patterns for threshold logic
+// (the ranges jointly cover u64, so no wildcard arm is needed).
 
 Score :: struct {
     points: u64,
@@ -19,16 +20,13 @@ Grade :: enum {
 
 grade :: (score: Score) -> Grade {
     total := score.points + score.bonus;
-    if total >= 90 {
-        return .A;
-    } else if total >= 80 {
-        return .B;
-    } else if total >= 70 {
-        return .C;
-    } else if total >= 60 {
-        return .D;
-    }
-    return .F;
+    return match total {
+        90..18446744073709551616 => .A,
+        80..90 => .B,
+        70..80 => .C,
+        60..70 => .D,
+        0..60 => .F,
+    };
 }
 
 bonus_for :: (g: Grade) -> u64 {

@@ -26,11 +26,12 @@ generic hash table in `examples/hashmap`: `generate_map` emits each
 instantiation explicitly, keyed by concrete type names, with
 `compile_error` for unsupported keys). Event-driven derivation (Model A)
 remains the serializer pattern. Type constructors
-(`slice_type`/`pointer_type`/`array_type`) are *not* needed for Model B —
-generated source writes `[]K` textually — and stay deferred; computed-record
-events likewise remain unimplemented pending a demonstrated need. D2's
-ID-stability semantics are defined regardless, as handlers already rely on
-named-id stability across waves.
+(`slice_type`/`pointer_type`/`many_pointer_type`/`array_type`) were then
+implemented anyway (they enable `HashMapOf(K, V)` as a computed type —
+the hashmap storage type is now computed, methods still explicit);
+computed-record events remain unimplemented pending a demonstrated need.
+D2's ID-stability semantics are defined regardless, as handlers already
+rely on named-id stability across waves.
 
 ## D2. Reflection ID stability across waves (defined)
 

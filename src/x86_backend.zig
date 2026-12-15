@@ -229,6 +229,7 @@ const Emitter = struct {
     refl_is_unsigned_index: ?usize = null,
     refl_is_pointer_index: ?usize = null,
     refl_type_module_index: ?usize = null,
+    refl_module_import_name_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -313,6 +314,7 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "is_unsigned_integer_type")) return self.refl_is_unsigned_index;
         if (std.mem.eql(u8, name, "is_pointer_type")) return self.refl_is_pointer_index;
         if (std.mem.eql(u8, name, "type_module")) return self.refl_type_module_index;
+        if (std.mem.eql(u8, name, "module_import_name")) return self.refl_module_import_name_index;
         return null;
     }
 
@@ -455,6 +457,12 @@ var refl_named_count: u64 = 0;
 var refl_total_count: u64 = 0;
 var refl_kinds_off: u32 = 0;
 var refl_modules_off: u32 = 0;
+var refl_module_count: u64 = 0;
+var refl_mod_starts_off: u32 = 0;
+var refl_mod_counts_off: u32 = 0;
+var refl_imp_to_off: u32 = 0;
+var refl_imp_alias_off: u32 = 0;
+var refl_imp_alias_len_off: u32 = 0;
 var refl_related_off: u32 = 0;
 var refl_failure_off: u32 = 0;
 var refl_tagtypes_off: u32 = 0;
@@ -1398,6 +1406,27 @@ const FuncGen = struct {
                 try self.loadValue(.rax, operand);
                 try self.rex(true, .rax, .rax);
                 try self.bs(&.{ 0xf7, 0xd0 }); // not rax
+                try self.extendReg(.rax, instruction.ty);
+                try self.storeRax(id);
+            },
+            .wrapping_add, .wrapping_sub, .wrapping_mul => |operands| {
+                // Hardware arithmetic wraps naturally; canonicalize width
+                // afterwards without a range trap.
+                try self.loadValue(.rax, operands[0]);
+                try self.loadValue(.rcx, operands[1]);
+                switch (instruction.operation) {
+                    .wrapping_add => try self.regReg(0x01, .rax, .rcx),
+                    .wrapping_sub => try self.regReg(0x29, .rax, .rcx),
+                    .wrapping_mul => {
+                        // IMUL r64, r/m64 (0F AF): destination is the reg
+                        // field (rax), source is r/m (rcx) — opposite of
+                        // regReg's dst-in-rm convention for ALU ops.
+                        try self.rex(true, .rax, .rcx);
+                        try self.bs(&.{ 0x0f, 0xaf }); // imul rax, rcx
+                        try self.modrm(3, .rax, Reg.rcx.low());
+                    },
+                    else => unreachable,
+                }
                 try self.extendReg(.rax, instruction.ty);
                 try self.storeRax(id);
             },
@@ -2750,6 +2779,7 @@ const ReflectionOp = enum {
     is_unsigned_integer_type,
     is_pointer_type,
     type_module,
+    module_import_name,
 };
 
 fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
@@ -3442,6 +3472,89 @@ fn genReflVariantFieldName(emitter: *const Emitter, field_names: u32) EmitError!
     return gen.code;
 }
 
+/// module_import_name(from, to) -> ?string over sret: presents the alias
+/// under which module `from` imports module `to` ("" when from == to),
+/// absent when not imported. Out-of-range modules trap invalid host call.
+fn genReflImportName(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const layout = try emitter.wrapperLayout(.{ .optional = .string });
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
+    const loop_label = gen.next_label;
+    gen.next_label += 1;
+    const found_label = gen.next_label;
+    gen.next_label += 1;
+    const empty_label = gen.next_label;
+    gen.next_label += 1;
+    const done_label = gen.next_label;
+    gen.next_label += 1;
+    try gen.b(0x55);
+    try gen.bs(&.{ 0x48, 0x89, 0xe5 });
+    try gen.b(0x53); // push rbx (sret)
+    try gen.bs(&.{ 0x48, 0x83, 0xec, 0x08 });
+    try gen.movRegReg(.rbx, .rdi);
+    try gen.movRegReg(.r12, .rsi); // from (callee-saved, survives memset)
+    try gen.movRegReg(.r13, .rdx); // to
+    try gen.movRegImm(.rcx, refl_module_count);
+    try gen.cmpReg(.r12, .rcx);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap
+    try gen.cmpReg(.r13, .rcx);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    try gen.cmpReg(.r12, .r13);
+    try gen.jccPatch(0x4, .label, empty_label); // je same module -> ""
+    try gen.movRegReg(.rcx, .r12);
+    try gen.leaRodata(.rax, refl_mod_counts_off);
+    try loadIdx8(&gen);
+    try gen.movRegReg(.r9, .rax); // count
+    try gen.movRegReg(.rcx, .r12);
+    try gen.leaRodata(.rax, refl_mod_starts_off);
+    try loadIdx8(&gen);
+    try gen.movRegReg(.r10, .rax); // start
+    try gen.xorZero(.r8); // i = 0
+    try gen.code.labels.put(emitter.allocator, loop_label, gen.pos());
+    try gen.cmpReg(.r8, .r9);
+    try gen.jccPatch(0x3, .label, done_label); // jae absent (tag stays 0)
+    try gen.movRegReg(.rcx, .r10);
+    try gen.regReg(0x01, .rcx, .r8); // rcx = start + i
+    try gen.leaRodata(.rax, refl_imp_to_off);
+    try loadIdx8(&gen);
+    try gen.cmpReg(.rax, .r13);
+    try gen.jccPatch(0x4, .label, found_label); // je
+    try gen.addRegImm8(.r8, 1);
+    try gen.jmpPatch(.label, loop_label);
+    try gen.code.labels.put(emitter.allocator, found_label, gen.pos());
+    try gen.movRegReg(.rcx, .r10);
+    try gen.regReg(0x01, .rcx, .r8);
+    try gen.leaRodata(.rax, refl_imp_alias_off);
+    try loadIdx8(&gen);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+    try gen.movRegReg(.rcx, .r10);
+    try gen.regReg(0x01, .rcx, .r8);
+    try gen.leaRodata(.rax, refl_imp_alias_len_off);
+    try loadIdx8(&gen);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset + 8), .rax);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.jmpPatch(.label, done_label);
+    try gen.code.labels.put(emitter.allocator, empty_label, gen.pos());
+    try gen.leaRodata(.rax, rodata_empty);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+    try gen.xorZero(.rax);
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset + 8), .rax);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.bs(&.{ 0x48, 0x83, 0xc4, 0x08 });
+    try gen.b(0x5b);
+    try gen.bs(&.{ 0xc9, 0xc3 });
+    try emitTrapInvalidBlock(&gen, trap_label);
+    return gen.code;
+}
+
 fn genPrint(emitter: *const Emitter, signed: bool, newline: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     const loop_label: u32 = 0;
@@ -3800,6 +3913,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .op = .is_unsigned_integer_type, .field = &emitter.refl_is_unsigned_index },
         .{ .op = .is_pointer_type, .field = &emitter.refl_is_pointer_index },
         .{ .op = .type_module, .field = &emitter.refl_type_module_index },
+        .{ .op = .module_import_name, .field = &emitter.refl_module_import_name_index },
     };
     for (refl_assign) |entry| {
         if (refl_needs.contains(entry.op)) {
@@ -3946,6 +4060,44 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
             try encoded.appendSlice(sa, std.mem.asBytes(&field_ty));
         }
         refl_field_types_off = try emitter.appendRodata(encoded.items);
+        // Module import tables for module_import_name: per-module starts/
+        // counts plus parallel (to_module, alias_off, alias_len) entries.
+        refl_module_count = module.program.forest.modules.len;
+        var mod_starts: std.ArrayList(u64) = .empty;
+        defer mod_starts.deinit(sa);
+        var mod_counts: std.ArrayList(u64) = .empty;
+        defer mod_counts.deinit(sa);
+        var imp_to: std.ArrayList(u64) = .empty;
+        defer imp_to.deinit(sa);
+        var imp_alias_off: std.ArrayList(u64) = .empty;
+        defer imp_alias_off.deinit(sa);
+        var imp_alias_len: std.ArrayList(u64) = .empty;
+        defer imp_alias_len.deinit(sa);
+        for (module.program.forest.modules) |mod| {
+            try mod_starts.append(sa, imp_to.items.len);
+            try mod_counts.append(sa, mod.imports.len);
+            for (mod.imports) |entry| {
+                try imp_to.append(sa, entry.module);
+                const abs_off = try emitter.appendRodata(entry.alias);
+                try imp_alias_off.append(sa, abs_off);
+                try imp_alias_len.append(sa, entry.alias.len);
+            }
+        }
+        encoded.clearRetainingCapacity();
+        for (mod_starts.items) |v| try encoded.appendSlice(sa, std.mem.asBytes(&v));
+        refl_mod_starts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (mod_counts.items) |v| try encoded.appendSlice(sa, std.mem.asBytes(&v));
+        refl_mod_counts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (imp_to.items) |v| try encoded.appendSlice(sa, std.mem.asBytes(&v));
+        refl_imp_to_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (imp_alias_off.items) |v| try encoded.appendSlice(sa, std.mem.asBytes(&v));
+        refl_imp_alias_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (imp_alias_len.items) |v| try encoded.appendSlice(sa, std.mem.asBytes(&v));
+        refl_imp_alias_len_off = try emitter.appendRodata(encoded.items);
     }
 
     // Rodata layout (owned by the emitter so codegen can append literals).
@@ -4053,6 +4205,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_array_element_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{8}));
     if (emitter.refl_variant_field_name_index != null) try funcs.append(allocator, try genReflVariantFieldName(&emitter, field_names));
     if (emitter.refl_type_module_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_modules_off));
+    if (emitter.refl_module_import_name_index != null) try funcs.append(allocator, try genReflImportName(&emitter));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -4186,6 +4339,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_is_unsigned_integer_type", .idx = emitter.refl_is_unsigned_index },
         .{ .name = "ko_ext_is_pointer_type", .idx = emitter.refl_is_pointer_index },
         .{ .name = "ko_ext_type_module", .idx = emitter.refl_type_module_index },
+        .{ .name = "ko_ext_module_import_name", .idx = emitter.refl_module_import_name_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;
@@ -5019,7 +5173,7 @@ test "native reflection validates kinds and indices" {
     try std.testing.expectEqualStrings("invalid host call", outcome2.stderr);
 }
 
-const ArithOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right };
+const ArithOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, wrapping_add, wrapping_sub, wrapping_mul };
 
 fn evalArithOp(a: i128, b: i128, op: ArithOp) i128 {
     return switch (op) {
@@ -5033,6 +5187,9 @@ fn evalArithOp(a: i128, b: i128, op: ArithOp) i128 {
         .bit_xor => a ^ b,
         .shift_left => a << @as(u7, @intCast(b)),
         .shift_right => a >> @as(u7, @intCast(b)),
+        .wrapping_add => a +% b,
+        .wrapping_sub => a -% b,
+        .wrapping_mul => a *% b,
     };
 }
 
@@ -5048,7 +5205,27 @@ fn arithOpText(op: ArithOp) []const u8 {
         .bit_xor => "^",
         .shift_left => "<<",
         .shift_right => ">>",
+        .wrapping_add => "+%",
+        .wrapping_sub => "-%",
+        .wrapping_mul => "*%",
     };
+}
+
+fn wrapArith(ty: []const u8, value: i128) i128 {
+    const bits: u7 = if (std.mem.eql(u8, ty, "i8") or std.mem.eql(u8, ty, "u8"))
+        8
+    else if (std.mem.eql(u8, ty, "i16") or std.mem.eql(u8, ty, "u16"))
+        16
+    else if (std.mem.eql(u8, ty, "i32") or std.mem.eql(u8, ty, "u32"))
+        32
+    else
+        64;
+    const masked = value & ((@as(i128, 1) << bits) - 1);
+    const signed = ty[0] == 'i';
+    if (signed and masked >= (@as(i128, 1) << (bits - 1))) {
+        return masked - (@as(i128, 1) << bits);
+    }
+    return masked;
 }
 
 fn arithFits(ty: []const u8, value: i128) bool {
@@ -5063,7 +5240,7 @@ test "differential arithmetic agrees across interpreter and direct backend" {
     const signed_types = [_][]const u8{ "i8", "i16", "i32", "i64" };
     const unsigned_types = [_][]const u8{ "u8", "u16", "u32", "u64" };
     const pairs = [_][2]i64{ .{ 7, 3 }, .{ -7, 3 }, .{ -7, -3 }, .{ 7, -3 } };
-    const ops = [_]Op{ .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor };
+    const ops = [_]Op{ .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .wrapping_add, .wrapping_sub, .wrapping_mul };
     for (signed_types) |ty| {
         for (pairs) |pair| {
             for (ops) |op| {
@@ -5093,7 +5270,11 @@ test "differential arithmetic agrees across interpreter and direct backend" {
                 if (op == .sub and pair[0] < pair[1]) continue;
                 const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {s} b); }}", .{ ty, pair[0], ty, pair[1], arithOpText(op) }, 0);
                 defer allocator.free(source);
-                const result: i128 = evalArithOp(pair[0], pair[1], op);
+                const raw_result: i128 = evalArithOp(pair[0], pair[1], op);
+                const result: i128 = if (op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul)
+                    wrapArith(ty, raw_result)
+                else
+                    raw_result;
                 var program = try interpreter.Program.init(allocator, source);
                 defer program.deinit();
                 try std.testing.expectEqual(interpreter.Value{ .integer = result }, try program.run("main", &.{}, null));
@@ -5194,6 +5375,60 @@ test "differential arithmetic agrees across interpreter and direct backend" {
             try std.testing.expectEqualStrings(expected_text, outcome.stdout);
         }
     }
+    // Wrapping ops overflow silently modulo 2^width (signed cases encode
+    // the sign bit as a 2^63 marker plus magnitude, avoiding checked casts).
+    const wrap_signed_cases = [_]struct { ty: []const u8, a: i128, b: i128, op: Op }{
+        .{ .ty = "i8", .a = 100, .b = 100, .op = .wrapping_add },
+        .{ .ty = "i8", .a = -100, .b = 100, .op = .wrapping_sub },
+        .{ .ty = "i16", .a = -32768, .b = -1, .op = .wrapping_mul },
+        .{ .ty = "i32", .a = 2147483647, .b = 1, .op = .wrapping_add },
+        .{ .ty = "i64", .a = 9223372036854775807, .b = 1, .op = .wrapping_add },
+        .{ .ty = "i64", .a = -9223372036854775807 - 1, .b = -1, .op = .wrapping_mul },
+    };
+    for (wrap_signed_cases) |case| {
+        const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; r: {s} = a {s} b; if r < 0 {{ return u64(-(r + 1)) + 9223372036854775808; }} return u64(r); }}", .{ case.ty, case.a, case.ty, case.b, case.ty, arithOpText(case.op) }, 0);
+        defer allocator.free(source);
+        const wrapped = wrapArith(case.ty, evalArithOp(case.a, case.b, case.op));
+        const expected_u64: u64 = if (wrapped < 0)
+            @as(u64, @intCast(-(wrapped + 1))) + 9223372036854775808
+        else
+            @as(u64, @intCast(wrapped));
+        var program = try interpreter.Program.init(allocator, source);
+        defer program.deinit();
+        try std.testing.expectEqual(interpreter.Value{ .integer = @as(i128, expected_u64) }, try program.run("main", &.{}, null));
+        const object = try emitSourceObject(allocator, source);
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(outcome.exited_cleanly);
+        const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{expected_u64});
+        defer allocator.free(expected_text);
+        try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+    }
+    const wrap_unsigned_cases = [_]struct { ty: []const u8, a: i128, b: i128, op: Op }{
+        .{ .ty = "u8", .a = 200, .b = 100, .op = .wrapping_add },
+        .{ .ty = "u8", .a = 16, .b = 16, .op = .wrapping_mul },
+        .{ .ty = "u32", .a = 4294967295, .b = 2, .op = .wrapping_mul },
+        .{ .ty = "u64", .a = 18446744073709551615, .b = 1, .op = .wrapping_add },
+    };
+    for (wrap_unsigned_cases) |case| {
+        const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {s} b); }}", .{ case.ty, case.a, case.ty, case.b, arithOpText(case.op) }, 0);
+        defer allocator.free(source);
+        const wrapped = wrapArith(case.ty, evalArithOp(case.a, case.b, case.op));
+        var program = try interpreter.Program.init(allocator, source);
+        defer program.deinit();
+        try std.testing.expectEqual(interpreter.Value{ .integer = wrapped }, try program.run("main", &.{}, null));
+        const object = try emitSourceObject(allocator, source);
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(outcome.exited_cleanly);
+        const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{@as(u64, @intCast(wrapped))});
+        defer allocator.free(expected_text);
+        try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+    }
     // Float operands to bitwise/shift ops are rejected by the checker.
     try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { x: f64 = 1.5; return u64(x & 1.0); }"));
     // Trap agreement: both engines must fail on boundary violations.
@@ -5282,7 +5517,69 @@ test "range patterns match natively and reject invalid bounds" {
     try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { return match 5 { 5..5 => 1, _ => 0 }; }"));
     try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { return match 5 { 9..2 => 1, _ => 0 }; }"));
     try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { x: i64 = 5; return match x { 0..10 => 1 }; }"));
+    // Full-range interval coverage needs no wildcard (single-column).
+    {
+        var program = try interpreter.Program.init(allocator, "main :: () -> u64 { x: u8 = 200; return match x { 0..128 => 1, 128..256 => 2 }; }");
+        defer program.deinit();
+        try std.testing.expectEqual(interpreter.Value{ .integer = 2 }, try program.run("main", &.{}, null));
+    }
+    try expectX86(allocator, "main :: () -> u64 { x: u8 = 200; return match x { 0..128 => 1, 128..256 => 2 }; }", null, "2\n");
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { x: u8 = 5; return match x { 0..128 => 1, 129..256 => 2 }; }"));
     try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "E :: enum { A }\nmain :: () -> u64 { return match E.A { 0..10 => 1, _ => 0 }; }"));
+}
+
+test "type constructors build computed records with composite fields" {
+    try expectX86(std.testing.allocator,
+        \\SliceOf :: (T: type) -> type { return slice_type(T); }
+        \\Wrap :: (T: type) -> type {
+        \\    return record_type_of("items", SliceOf(T), "fixed", array_type(T, 3), "next", pointer_type(T), "opt", optional_type(T), "many", many_pointer_type(T));
+        \\}
+        \\Bag :: Wrap(u64);
+        \\main :: () -> u64 {
+        \\    ones: []u64 = fill_slice(1, 7);
+        \\    bag := Bag { items: fill_slice(2, 9), fixed: [10, 20, 30], next: &ones[0], opt: 5, many: raw_data(ones) };
+        \\    total: u64 = 0;
+        \\    total += bag.items[0] + bag.items[1];
+        \\    total += bag.fixed[2];
+        \\    total += bag.next.*;
+        \\    if bag.opt |v| { total += v; }
+        \\    total += u64(bag.many[0]);
+        \\    return total;
+        \\}
+    , null, "67\n");
+}
+
+test "native module reflection resolves imports and traps out of range" {
+    const allocator = std.testing.allocator;
+    try expectX86(allocator,
+        \\extern find_type :: (name: string) -> ?u64;
+        \\extern type_module :: (id: u64) -> u64;
+        \\extern module_import_name :: (from_module: u64, to_module: u64) -> ?string;
+        \\Item :: struct { v: u64 }
+        \\main :: () -> u64 {
+        \\    total: u64 = 0;
+        \\    if find_type("Item") |iid| {
+        \\        total += type_module(iid);
+        \\    } else { return 0; }
+        \\    if module_import_name(0, 0) |alias| {
+        \\        total += 100 + alias.len;
+        \\    } else { return 0; }
+        \\    return total;
+        \\}
+    , null, "100\n");
+    // Out-of-range module indices trap instead of reading past the tables.
+    {
+        const object = try emitSourceObject(allocator,
+            \\extern module_import_name :: (from_module: u64, to_module: u64) -> ?string;
+            \\main :: () -> u64 { if module_import_name(0, 99) |alias| { return alias.len; } return 0; }
+        );
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings("invalid host call", outcome.stderr);
+    }
 }
 
 test "discard capture runs natively" {

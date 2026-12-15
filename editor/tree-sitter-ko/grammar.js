@@ -51,12 +51,12 @@ module.exports = grammar({
     defer_statement: $ => seq('defer', $.statement),
     break_statement: $ => seq('break', ';'),
     continue_statement: $ => seq('continue', ';'),
-    assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>='), $.expression, ';'),
+    assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>=', '+%=', '-%=', '*%='), $.expression, ';'),
     expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.if_expression, $.match_expression, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
     comptime_expression: $ => seq('comptime', choice($.block, $.expression)),
     binary_expression: $ => choice(
       prec.right(1, seq($.expression, 'or', choice($.expression, $.block, 'break', 'continue', seq('return', optional($.expression))))),
-      ...[['|>'], ['..'], ['||'], ['&&'], ['|'], ['^'], ['&'], ['==', '!='], ['<', '>', '<=', '>='], ['<<', '>>'], ['+', '-'], ['*', '/', '%']]
+      ...[['|>'], ['..'], ['||'], ['&&'], ['|'], ['^'], ['&'], ['==', '!='], ['<', '>', '<=', '>='], ['<<', '>>'], ['+', '-', '+%', '-%'], ['*', '/', '%', '*%']]
         .map((ops, i) => prec.left(i + 2, seq($.expression, ops.length === 1 ? ops[0] : choice(...ops), $.expression))),
     ),
     unary_expression: $ => prec(14, seq(choice('!', '-', '&', '~', 'try'), $.expression)),
