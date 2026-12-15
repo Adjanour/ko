@@ -37,11 +37,12 @@ new categories must be added to the runner's category list in
 and direct backend" discovers cases by walking `conformance/<category>/`:
 single `.ko` files, and directories containing `main.ko` for multi-file
 (module/`ko.deps`) cases. Every case runs through the full generation
-pipeline (`reflection.compileGraph`, with `ko.deps` discovery) on the
-interpreter, plus the direct x86-64 backend (image → IR → object →
-`zig cc` link → execute). IR-interpreter and LLVM agreement for the same
-semantics is covered by the differential corpus in
-`src/llvm_backend.zig` and the arithmetic differential tests.
+pipeline (`reflection.compileGraph`, with `ko.deps` discovery) on four
+engines: the AST interpreter, the IR interpreter (`Image.runViaIr`), the
+direct x86-64 backend (image → IR → object → `zig cc` link → execute),
+and the LLVM backend (image → IR → LLVM text → `zig cc` link → execute).
+The LLVM leg skips cases that call runtime reflection procedures —
+those host procedures are undefined symbols on LLVM by design.
 
 Case conventions for the runner: `main` returns `u64` (the oracle is the
 return value, printed by the native shim), cases do not print, and

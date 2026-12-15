@@ -1443,7 +1443,7 @@ const Emitter = struct {
                             try self.write("  {s} = icmp sle i128 {s}, {d}\n", .{ above, wide, hi });
                             try self.write("  {s} = and i1 {s}, {s}\n", .{ in_range, below, above });
                             try self.write("  {s} = xor i1 {s}, true\n", .{ out_of_range, in_range });
-                            try self.trap(.bounds, out_of_range);
+                            try self.trap(.overflow, out_of_range);
                             try self.write("  {s} = trunc {s} {s} to {s}\n", .{ result, "i128", wide, try emitter.intType(dst_ty) });
                         }
                         try self.storeScalar(id, result);
@@ -1477,7 +1477,7 @@ const Emitter = struct {
                         try self.write("  {s} = fcmp olt double {s}, {d:.1}\n", .{ below_hi, widened, hi_excl });
                         try self.write("  {s} = and i1 {s}, {s}\n", .{ in_range, above_lo, below_hi });
                         try self.write("  {s} = xor i1 {s}, true\n", .{ out_of_range, in_range });
-                        try self.trap(.bounds, out_of_range);
+                        try self.trap(.overflow, out_of_range);
                         try self.write("  {s} = {s} double {s} to {s}\n", .{ result, if (isSigned(dst_kind)) "fptosi" else "fptoui", widened, try emitter.intType(dst_ty) });
                         try self.storeScalar(id, result);
                     },

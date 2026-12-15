@@ -5722,6 +5722,58 @@ test "x86 emission traps checked overflow and division by zero" {
 // its expected outcome in a `// EXPECT:` header line (run <value>,
 // trap [stderr], or reject) and must agree across the AST interpreter
 // and the direct x86 backend. See docs/CONFORMANCE.md.
+
+const LlvmOutcome = struct { stdout: []u8, stderr: []u8, exited_cleanly: bool };
+
+fn linkRunLlvm(allocator: std.mem.Allocator, module: *const ir.Module) !LlvmOutcome {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try @import("llvm_backend.zig").emitModule(allocator, module, &aw.writer);
+    const ll_text = try aw.toOwnedSlice();
+    defer allocator.free(ll_text);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    try dir.dir.writeFile(io, .{ .sub_path = "prog.ll", .data = ll_text });
+    const ll_path = try dir.dir.realPathFileAlloc(io, "prog.ll", allocator);
+    defer allocator.free(ll_path);
+    const exe_path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(ll_path).?, "prog" });
+    defer allocator.free(exe_path);
+    const compiled = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "cc", ll_path, "-o", exe_path } });
+    defer allocator.free(compiled.stdout);
+    defer allocator.free(compiled.stderr);
+    if (!compiled.term.success()) {
+        std.debug.print("conformance zig cc failed:\n{s}{s}\n--- prog.ll ---\n{s}\n", .{ compiled.stdout, compiled.stderr, ll_text });
+        return error.CompileFailed;
+    }
+    const ran = try std.process.run(allocator, io, .{ .argv = &.{exe_path} });
+    return .{ .stdout = ran.stdout, .stderr = ran.stderr, .exited_cleanly = ran.term.success() };
+}
+
+
+/// True when the source calls runtime reflection host procedures (which
+/// are undefined symbols on the LLVM backend by design).
+fn usesRuntimeReflection(data: []const u8) bool {
+    const names = [_][]const u8{
+        "find_type",          "type_name",        "type_size",       "type_alignment",
+        "field_count",        "field_offset",     "field_size",      "field_name",
+        "field_type",         "record_type",      "pointer_pointee", "slice_element",
+        "enum_type",          "enum_size",        "enum_tag_type",   "enum_payload_offset",
+        "variant_count",      "variant_field_count", "variant_field_offset",
+        "variant_field_type", "variant_name",     "variant_field_name",
+        "wrapped_payload_type", "wrapped_payload_offset", "type_tag",
+        "failure_payload_type", "is_integer_type", "is_float_type", "is_bool_type",
+        "is_string_type", "is_record_type", "is_enum_type", "is_optional_type",
+        "is_slice_type", "is_array_type", "is_signed_integer_type",
+        "is_unsigned_integer_type", "is_pointer_type", "array_element",
+        "type_module", "module_import_name",
+    };
+    for (names) |name| {
+        if (std.mem.indexOf(u8, data, name) != null) return true;
+    }
+    return false;
+}
+
 fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_path: []const u8, data: []const u8) !void {
     const Expectation = enum { run, trap, reject };
     var kind: Expectation = undefined;
@@ -5791,6 +5843,16 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
             std.debug.print("conformance {s}: interpreter gave {any}, want {d}\n", .{ case_name, interpreted, expected_value });
             return error.TestExpectedEqual;
         }
+        // IR-interpreter leg.
+        {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            const ir_result = try image.runViaIr(null, &scratch);
+            if (ir_result != .integer or ir_result.integer != expected_value) {
+                std.debug.print("conformance {s}: IR interpreter gave {any}, want {d}\n", .{ case_name, ir_result, expected_value });
+                return error.TestExpectedEqual;
+            }
+        }
         const module = try ir.lowerModule(allocator, &image.program, "main");
         defer module.deinit(allocator);
         var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -5810,6 +5872,17 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         if (!std.mem.eql(u8, expected_text, outcome.stdout)) {
             std.debug.print("conformance {s}: native gave '{s}', want '{s}'\n", .{ case_name, outcome.stdout, expected_text });
             return error.TestExpectedEqual;
+        }
+        // LLVM leg (skipped for runtime-reflection cases: those host
+        // procedures are undefined symbols on LLVM by design).
+        if (!usesRuntimeReflection(data)) {
+            const llvm_outcome = try linkRunLlvm(allocator, &module);
+            defer allocator.free(llvm_outcome.stdout);
+            defer allocator.free(llvm_outcome.stderr);
+            if (!llvm_outcome.exited_cleanly or !std.mem.eql(u8, expected_text, llvm_outcome.stdout)) {
+                std.debug.print("conformance {s}: LLVM gave '{s}' (clean={any}), want '{s}'\n", .{ case_name, llvm_outcome.stdout, llvm_outcome.exited_cleanly, expected_text });
+                return error.TestExpectedEqual;
+            }
         }
         return;
     }
@@ -5834,6 +5907,29 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
     }
     if (expected_stderr.len != 0 and !std.mem.eql(u8, expected_stderr, outcome.stderr)) {
         std.debug.print("conformance {s}: native stderr '{s}', want '{s}'\n", .{ case_name, outcome.stderr, expected_stderr });
+        return error.TestExpectedEqual;
+    }
+    // IR-interpreter leg must also trap.
+    {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        if (image.runViaIr(null, &scratch)) |value| {
+            std.debug.print("conformance {s}: IR interpreter returned {any}, want trap\n", .{ case_name, value });
+            return error.TestExpectedEqual;
+        } else |_| {}
+    }
+    // LLVM leg must also trap (reuse the module lowered above; skipped
+    // for runtime-reflection cases, undefined symbols there by design).
+    if (usesRuntimeReflection(data)) return;
+    const llvm_outcome = try linkRunLlvm(allocator, &module);
+    defer allocator.free(llvm_outcome.stdout);
+    defer allocator.free(llvm_outcome.stderr);
+    if (llvm_outcome.exited_cleanly) {
+        std.debug.print("conformance {s}: LLVM exited cleanly, want trap\n", .{case_name});
+        return error.TestExpectedEqual;
+    }
+    if (expected_stderr.len != 0 and !std.mem.eql(u8, expected_stderr, llvm_outcome.stderr)) {
+        std.debug.print("conformance {s}: LLVM stderr '{s}', want '{s}'\n", .{ case_name, llvm_outcome.stderr, expected_stderr });
         return error.TestExpectedEqual;
     }
 }
