@@ -1,0 +1,6 @@
+// Address lives in its own module: Person (in model.ko) references it
+// cross-module, exercising qualified generated calls (geo.Address_to_json).
+import jsonrt;
+import std.strings;
+
+Address :: struct { city: string, country: string }

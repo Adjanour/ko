@@ -228,6 +228,7 @@ const Emitter = struct {
     refl_is_signed_index: ?usize = null,
     refl_is_unsigned_index: ?usize = null,
     refl_is_pointer_index: ?usize = null,
+    refl_type_module_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -311,6 +312,7 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "is_signed_integer_type")) return self.refl_is_signed_index;
         if (std.mem.eql(u8, name, "is_unsigned_integer_type")) return self.refl_is_unsigned_index;
         if (std.mem.eql(u8, name, "is_pointer_type")) return self.refl_is_pointer_index;
+        if (std.mem.eql(u8, name, "type_module")) return self.refl_type_module_index;
         return null;
     }
 
@@ -452,6 +454,7 @@ var refl_string_off: u32 = 0;
 var refl_named_count: u64 = 0;
 var refl_total_count: u64 = 0;
 var refl_kinds_off: u32 = 0;
+var refl_modules_off: u32 = 0;
 var refl_related_off: u32 = 0;
 var refl_failure_off: u32 = 0;
 var refl_tagtypes_off: u32 = 0;
@@ -1515,6 +1518,16 @@ const FuncGen = struct {
                     return;
                 }
                 try self.loadValue(.rax, operand);
+                // Checked casts: a negative signed source never fits an
+                // unsigned destination (the interpreter traps here too;
+                // checkRange64 alone would wrap it silently).
+                if (!dst.signed) {
+                    const src_info = integerInfo(src_ty) orelse return error.UnsupportedIrOperation;
+                    if (src_info.signed) {
+                        try self.testReg(.rax);
+                        try self.trapCond(0x8, .overflow); // js negative -> unsigned
+                    }
+                }
                 try self.checkRange64(dst);
                 try self.extendReg(.rax, instruction.ty);
                 try self.storeRax(id);
@@ -2697,6 +2710,7 @@ const ReflectionOp = enum {
     is_signed_integer_type,
     is_unsigned_integer_type,
     is_pointer_type,
+    type_module,
 };
 
 fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
@@ -3746,6 +3760,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .op = .is_signed_integer_type, .field = &emitter.refl_is_signed_index },
         .{ .op = .is_unsigned_integer_type, .field = &emitter.refl_is_unsigned_index },
         .{ .op = .is_pointer_type, .field = &emitter.refl_is_pointer_index },
+        .{ .op = .type_module, .field = &emitter.refl_type_module_index },
     };
     for (refl_assign) |entry| {
         if (refl_needs.contains(entry.op)) {
@@ -3841,6 +3856,12 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
             try encoded.appendSlice(sa, std.mem.asBytes(&kind64));
         }
         refl_kinds_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const module64: u64 = ty.module;
+            try encoded.appendSlice(sa, std.mem.asBytes(&module64));
+        }
+        refl_modules_off = try emitter.appendRodata(encoded.items);
         encoded.clearRetainingCapacity();
         for (tables.types) |ty| {
             const related: u64 = @backingInt(ty.related_type);
@@ -3992,6 +4013,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_is_pointer_index != null) try funcs.append(allocator, try genReflKindPredicate(&emitter, &.{ @backingInt(metadata.Kind.single_pointer), @backingInt(metadata.Kind.many_pointer) }));
     if (emitter.refl_array_element_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{8}));
     if (emitter.refl_variant_field_name_index != null) try funcs.append(allocator, try genReflVariantFieldName(&emitter, field_names));
+    if (emitter.refl_type_module_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, refl_modules_off));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -4124,6 +4146,7 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_is_signed_integer_type", .idx = emitter.refl_is_signed_index },
         .{ .name = "ko_ext_is_unsigned_integer_type", .idx = emitter.refl_is_unsigned_index },
         .{ .name = "ko_ext_is_pointer_type", .idx = emitter.refl_is_pointer_index },
+        .{ .name = "ko_ext_type_module", .idx = emitter.refl_type_module_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;
@@ -4469,7 +4492,7 @@ test "handler-generated specialized map runs interpreted and natively" {
     var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
     var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
     defer image.deinit();
-    try std.testing.expectEqual(interpreter.Value{ .integer = 24 }, try image.run());
+    try std.testing.expectEqual(interpreter.Value{ .integer = 111 }, try image.run());
     const module = try ir.lowerModule(allocator, &image.program, "main");
     defer module.deinit(allocator);
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -4481,7 +4504,7 @@ test "handler-generated specialized map runs interpreted and natively" {
     defer allocator.free(outcome.stdout);
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
-    try std.testing.expectEqualStrings("24\n", outcome.stdout);
+    try std.testing.expectEqualStrings("111\n", outcome.stdout);
 }
 
 test "inline metaprogramming in the entry module runs interpreted and natively" {
@@ -4955,6 +4978,109 @@ test "native reflection validates kinds and indices" {
     defer allocator.free(outcome2.stderr);
     try std.testing.expect(!outcome2.exited_cleanly);
     try std.testing.expectEqualStrings("invalid host call", outcome2.stderr);
+}
+
+const ArithOp = enum { add, sub, mul, div, mod };
+
+fn evalArithOp(a: i128, b: i128, op: ArithOp) i128 {
+    return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => @divTrunc(a, b),
+        .mod => @rem(a, b),
+    };
+}
+
+fn arithOpChar(op: ArithOp) u8 {
+    return switch (op) {
+        .add => '+',
+        .sub => '-',
+        .mul => '*',
+        .div => '/',
+        .mod => '%',
+    };
+}
+
+test "differential arithmetic agrees across interpreter and direct backend" {
+    const allocator = std.testing.allocator;
+    const Op = ArithOp;
+    const signed_types = [_][]const u8{ "i8", "i16", "i32", "i64" };
+    const unsigned_types = [_][]const u8{ "u8", "u16", "u32", "u64" };
+    const pairs = [_][2]i64{ .{ 7, 3 }, .{ -7, 3 }, .{ -7, -3 }, .{ 7, -3 } };
+    const ops = [_]Op{ .add, .sub, .mul, .div, .mod };
+    for (signed_types) |ty| {
+        for (pairs) |pair| {
+            for (ops) |op| {
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(i64(a {c} b) + 1000); }}", .{ ty, pair[0], ty, pair[1], arithOpChar(op) }, 0);
+                defer allocator.free(source);
+                const result: i128 = evalArithOp(pair[0], pair[1], op) + 1000;
+                const expected_u64 = @as(u64, @intCast(result));
+                var program = try interpreter.Program.init(allocator, source);
+                defer program.deinit();
+                try std.testing.expectEqual(interpreter.Value{ .integer = result }, try program.run("main", &.{}, null));
+                const object = try emitSourceObject(allocator, source);
+                defer allocator.free(object);
+                const outcome = try linkAndRun(allocator, object, null);
+                defer allocator.free(outcome.stdout);
+                defer allocator.free(outcome.stderr);
+                try std.testing.expect(outcome.exited_cleanly);
+                const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{expected_u64});
+                defer allocator.free(expected_text);
+                try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+            }
+        }
+    }
+    const upairs = [_][2]u64{ .{ 7, 3 }, .{ 42, 6 }, .{ 0, 5 }, .{ 100, 2 } };
+    for (unsigned_types) |ty| {
+        for (upairs) |pair| {
+            for (ops) |op| {
+                if (op == .sub and pair[0] < pair[1]) continue;
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {c} b); }}", .{ ty, pair[0], ty, pair[1], arithOpChar(op) }, 0);
+                defer allocator.free(source);
+                const result: i128 = evalArithOp(pair[0], pair[1], op);
+                var program = try interpreter.Program.init(allocator, source);
+                defer program.deinit();
+                try std.testing.expectEqual(interpreter.Value{ .integer = result }, try program.run("main", &.{}, null));
+                const object = try emitSourceObject(allocator, source);
+                defer allocator.free(object);
+                const outcome = try linkAndRun(allocator, object, null);
+                defer allocator.free(outcome.stdout);
+                defer allocator.free(outcome.stderr);
+                try std.testing.expect(outcome.exited_cleanly);
+                const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{@as(u64, @intCast(result))});
+                defer allocator.free(expected_text);
+                try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+            }
+        }
+    }
+    // Trap agreement: both engines must fail on boundary violations.
+    const traps = [_]struct { source: []const u8, stderr: []const u8 }{
+        .{ .source = "main :: () -> u64 { a: i64 = 9223372036854775807; return u64(a + 1); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i64 = -9223372036854775807 - 1; return u64(a - 1); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i8 = 100; b: i8 = 100; return u64(a + b); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: u64 = 18446744073709551615; return a + 1; }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i64 = -9223372036854775807 - 1; b: i64 = -1; return u64(a / b); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a / 0); }", .stderr = "division by zero" },
+        .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a % 0); }", .stderr = "division by zero" },
+    };
+    for (traps) |trap| {
+        const source_z = try allocator.dupeSentinel(u8, trap.source, 0);
+        defer allocator.free(source_z);
+        var program = try interpreter.Program.init(allocator, source_z);
+        defer program.deinit();
+        const interpreted = program.run("main", &.{}, null);
+        if (interpreted) |_| {
+            return error.TestExpectedEqual;
+        } else |_| {}
+        const object = try emitSourceObject(allocator, source_z);
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        try std.testing.expect(!outcome.exited_cleanly);
+        try std.testing.expectEqualStrings(trap.stderr, outcome.stderr);
+    }
 }
 
 test "match statements whose arms all return lower at block end" {

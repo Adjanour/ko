@@ -24,7 +24,7 @@ generated procedures; no runtime reflection is involved in the output.
 | Enums with payloads | Works; needed `variant_field_name` (was missing, F1). Externally-tagged JSON: `{"Pair":{"first":5,...}}`. |
 | Recursive types through pointers | Works (`Node.next: ?*Node`); construction must live in arena storage — `&local` chains are (correctly) rejected by the lifetime checker (F7). |
 | Unsupported types (float, fallible) | Rejected at compile time with a precise message via the new `compile_error` host procedure (F2). |
-| Cross-module records | Entry→model works (generated procs land in `model`, called as `model.Person_to_json`). A *field* whose record lives in a third module cannot be called unqualified — no qualified-name introspection exists (F6/F8; example keeps field types in one module). |
+| Cross-module records | Works (F6/F8 fixed): `Address` lives in `geo`, `Person` in `model`; the handler qualifies via `type_module` + `module_import_name` (`geo.Address_to_json(...)`) and `compile_error`s if the target module isn't imported. |
 
 Verified identical output (JSON + return 217) on the AST interpreter, LLVM
 native, and direct x86. Guest tests in `main.ko`; x86 test in
@@ -42,19 +42,22 @@ native, and direct x86. Guest tests in `main.ko`; x86 test in
 
 ## Experiment 2: generic hash map (`examples/hashmap`)
 
-Spike result: the aspirational `HashMapOf(string, u64)` computed type
-cannot be built today — there is no `slice_type(T)` (or pointer/array)
-type constructor for `record_type_of`, and computed records receive no
-checked-type event, so no handler could specialize procedures for them
-(F9, missing primitives). The written-struct route works: a handler
-keyed on `StringU64Map` generates `string_u64_map_init/get/insert`
-(association list, linear search, exact-fit growth — hashing deferred).
-Generated code obeys the normal ownership pattern (`*Map` copy-out/
-write-back, arena-backed slices). Verified interpreted + native (24).
+The aspirational `HashMapOf(string, u64)` computed type cannot be built
+today — there is no `slice_type(T)` (or pointer/array) type constructor
+for `record_type_of`, and computed records receive no checked-type
+event, so no handler could specialize procedures for them (F9).
+**Model B (explicit instantiation) works and is implemented** in
+`examples/hashmap`: a compile-time `generate_map(key_ty, val_ty, ...)`
+procedure emits a real open-addressing hash table (power-of-two capacity,
+linear probing, growth at 70% load with rehash) per instantiation —
+`StringU64Map` and `U64StringMap` are both generated and exercised,
+including growth past initial capacity. Generated code obeys the normal
+ownership pattern (`*Map` copy-out/write-back, arena-backed slices).
+Verified interpreted + native (111). See DESIGN_DECISIONS D1.
 
-Next step if pursued: `slice_type`/`pointer_type` constructors and a
-checked-type event for computed records — both are compiler features the
-experiment now justifies, to be designed deliberately rather than rushed.
+Hashing itself exposed a language gap (F13): Kō has no bitwise operators
+and no wrapping arithmetic (all ops checked), so FNV/splitmix are
+inexpressible; the example uses a prime-modulus polynomial hash instead.
 
 ## Experiment 3: adversarial metaprogramming
 
@@ -97,22 +100,34 @@ metaprogramming is not an escape hatch from the safety guarantees.
 - **F5 (by design).** `&param` is rejected: parameters are immutable
   locals-by-copy. Copy-to-local then address (`e := expr; &e`) is the
   established idiom (cf. `std.mem`). No change.
-- **F6 (missing primitive, open).** Handlers fire for stdlib types too,
+- **F6 (missing primitive, fixed).** Handlers fire for stdlib types too,
   and fragments land in the std module where user aliases (`strings.`)
-  don't exist. No `type_module` introspection to filter by module;
-  example skips `"Builder"` by name. Candidate: `type_module(id)`.
+  don't exist. Added `type_module(id)` (interpreter + native x86);
+  handlers can now filter/qualify by owning module.
 - **F7 (by design, with a gap).** Lifetime rules reject `&local` stored
   into other locals and slices of local arrays stored into records;
   arena storage (`fill_slice`) is the sanctioned pattern. Gap: field
   assignment through a slice index (`nodes[0].next = ...`) is not an
   assignment target — whole-element assignment is the workaround.
-- **F8 (missing primitive, open).** No qualified type names: a handler
-  cannot name `geo.Address_to_json` from another module. Candidate:
-  `type_qualified_name(id)` relative to the destination module's imports.
-- **F9 (missing primitive, open).** No `slice_type`/`pointer_type`/
-  `array_type` constructors, and computed records get no declaration
-  event — generic `HashMapOf(K, V)`-style specialization is impossible
-  today; written struct + naming convention is the route.
+- **F8 (missing primitive, fixed).** No qualified type names: a handler
+  could not name `geo.Address_to_json` from another module. Added
+  `module_import_name(from, to) -> ?string` (interpreter host; handlers
+  run there) — the serializer now qualifies cross-module calls and
+  `compile_error`s when the target module isn't imported (F6/F8 case in
+  the case table above now passes with `geo.Address`).
+- **F9 (missing primitives, circumvented by design).** No
+  `slice_type`/`pointer_type`/`array_type` constructors, and computed
+  records get no declaration event — `HashMapOf(K, V)` computed types
+  remain impossible. Explicit instantiation (Model B, DESIGN_DECISIONS
+  D1) is the adopted route for construction-style generics and needs
+  neither.
+- **F13 (missing primitive, open — language gap).** Kō has no bitwise
+  operators (`^ & | << >>`) and no wrapping arithmetic (all arithmetic
+  is checked). Hashing, checksums, bitboards, and compression are
+  fundamentally impaired: FNV/splitmix cannot be expressed; the hash
+  table uses a bounded prime-modulus polynomial hash instead. Adding
+  bitwise ops (and possibly wrapping variants) is a language decision
+  for the from-scratch rewrite to weigh.
 - **F10 (compiler bugs, fixed).** Match-tail IR lowering (previous
   experiment) and x86 signed add/sub range checks (this one). Both found
   by generated code exercising paths handwritten examples hadn't.

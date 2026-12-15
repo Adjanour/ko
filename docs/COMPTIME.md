@@ -279,6 +279,8 @@ services — during build dispatch):
 | `is_bool_type(id)`, `is_string_type(id)`, `is_record_type(id)`, `is_enum_type(id)`, `is_optional_type(id)`, `is_slice_type(id)`, `is_array_type(id)`, `is_pointer_type(id)` | `bool` kind predicates |
 | `array_element(id)` | element TypeId of an array type |
 | `variant_field_name(id, v, i)` | `string` payload field name |
+| `type_module(id)` | owning module index of a type (`u64`; native on x86) |
+| `module_import_name(from, to)` | `?string` alias under which module `from` imports module `to` (`""` if same, `none` if not imported; interpreter-host only) |
 
 Ids are host `TypeId` backing values: primitives and records are sequential,
 enums/pointers/slices/arrays/wrappers live in their category ranges

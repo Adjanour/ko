@@ -1,0 +1,62 @@
+// Runtime helpers the generated serializers call. They live in their own
+// module (imported by both geo and model) because generated code can only
+// call what its destination module can see — the handlers in main.ko emit
+// qualified `jsonrt.` calls.
+import std.strings;
+
+append_json_string :: (b: *strings.Builder, text: string) -> void {
+    strings.write_byte(b, '"');
+    for i in 0..text.len {
+        c := text[i];
+        if c == '"' {
+            strings.write_string(b, "\\\"");
+        } else if c == '\\' {
+            strings.write_string(b, "\\\\");
+        } else if c == '\n' {
+            strings.write_string(b, "\\n");
+        } else if c == '\r' {
+            strings.write_string(b, "\\r");
+        } else if c == '\t' {
+            strings.write_string(b, "\\t");
+        } else if c < 0x20 {
+            append_json_escape_u8(b, c);
+        } else {
+            strings.write_byte(b, c);
+        }
+    }
+    strings.write_byte(b, '"');
+}
+
+append_json_escape_u8 :: (b: *strings.Builder, c: u8) -> void {
+    digits := "0123456789abcdef";
+    strings.write_string(b, "\\u00");
+    strings.write_byte(b, digits[u64(c) / 16]);
+    strings.write_byte(b, digits[u64(c) % 16]);
+}
+
+append_json_u64 :: (b: *strings.Builder, value: u64) -> void {
+    digits: []u8 = fill_slice(20, 0);
+    pos: u64 = 20;
+    remaining := value;
+    if remaining == 0 {
+        strings.write_byte(b, '0');
+        return;
+    }
+    while remaining > 0 {
+        pos -= 1;
+        digits[pos] = u8(remaining % 10 + '0');
+        remaining /= 10;
+    }
+    for i in pos..20 {
+        strings.write_byte(b, digits[i]);
+    }
+}
+
+append_json_i64 :: (b: *strings.Builder, value: i64) -> void {
+    if value < 0 {
+        strings.write_byte(b, '-');
+        append_json_u64(b, u64(-(value + 1)) + 1);
+        return;
+    }
+    append_json_u64(b, u64(value));
+}

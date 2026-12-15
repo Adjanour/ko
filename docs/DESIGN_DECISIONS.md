@@ -21,12 +21,16 @@ behaviour follows. Construction-style generation (a map type that exists
 *in order to* have operations) fits explicit invocation better:
 discoverability and control are higher, lifecycle is simpler.
 
-**Decision: defer.** Prerequisites either way: `slice_type`/`pointer_type`/
-`array_type` type constructors (today only `optional_type` + `record_type_of`
-exist, and `record_type_of` takes only already-denotable types), and the
-ID-stability semantics of D2 (events for computed records before their ids
-are stable across waves would compound the problem). Both models may
-coexist. Revisit after a second construction-style experiment.
+**Decision: Model B adopted for construction-style generics** (actual
+generic hash table in `examples/hashmap`: `generate_map` emits each
+instantiation explicitly, keyed by concrete type names, with
+`compile_error` for unsupported keys). Event-driven derivation (Model A)
+remains the serializer pattern. Type constructors
+(`slice_type`/`pointer_type`/`array_type`) are *not* needed for Model B —
+generated source writes `[]K` textually — and stay deferred; computed-record
+events likewise remain unimplemented pending a demonstrated need. D2's
+ID-stability semantics are defined regardless, as handlers already rely on
+named-id stability across waves.
 
 ## D2. Reflection ID stability across waves (defined)
 

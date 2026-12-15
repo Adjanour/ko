@@ -43,7 +43,7 @@ pub const Image = struct {
     }
 
     pub fn run(image: *const Image) interpreter.RunError!Value {
-        const services: Services = .{ .tables = image.tables };
+        const services: Services = .{ .tables = image.tables, .modules = image.program.forest.modules };
         return image.program.run("main", &.{}, services.host());
     }
 
@@ -52,12 +52,12 @@ pub const Image = struct {
     }
 
     pub fn runInArenaWithHost(image: *const Image, arguments: []const Value, host: ?interpreter.Host, arena: *std.heap.ArenaAllocator) interpreter.RunError!Value {
-        const services: Services = .{ .tables = image.tables, .fallback = host };
+        const services: Services = .{ .tables = image.tables, .fallback = host, .modules = image.program.forest.modules };
         return image.program.runInArena("main", arguments, services.host(), arena);
     }
 
     pub fn runTest(image: *const Image, declaration: Ast.NodeId, fallback: ?interpreter.Host, arena: *std.heap.ArenaAllocator) interpreter.RunError!Value {
-        const services: Services = .{ .tables = image.tables, .fallback = fallback };
+        const services: Services = .{ .tables = image.tables, .fallback = fallback, .modules = image.program.forest.modules };
         return image.program.runTest(declaration, services.host(), arena);
     }
 
@@ -266,7 +266,7 @@ fn compileInputs(
         .diagnostic = diagnostic,
         .loop_budget = &loop_budget,
     };
-    var services: Services = .{ .tables = try metadata.emit(allocator, target, types), .generation = &generation };
+    var services: Services = .{ .tables = try metadata.emit(allocator, target, types), .generation = &generation, .modules = if (graph) |input| input.modules else &.{} };
     // Inline metaprogramming: the build closure of entry-module
     // declarations (build/handlers/comptime blocks and what they transitively
     // reference, minus `main`) joins the build program, so
@@ -458,7 +458,7 @@ fn compileInputs(
     // Rebase extracted-relative chunks by the host-signature length.
     for (site_chunks.items) |*chunk| chunk.build_start += @intCast(metaprogram_start);
     generation.site_chunks = try site_chunks.toOwnedSlice(allocator);
-    const build_queries: Services = .{ .tables = services.tables };
+    const build_queries: Services = .{ .tables = services.tables, .modules = services.modules };
     var build_failure: ?interpreter.Diagnostic = null;
     var build_program = interpreter.Program.initWithConstantHostAndBudget(
         backing,
@@ -591,7 +591,7 @@ fn compileInputs(
             .{ .path = "<reflection>", .source = try std.fmt.allocPrintSentinel(allocator, "{s}\nemit_field :: (id: u64, index: u64) {{}}\nemit_source :: (source: string) {{}}\n", .{host_signatures}, 0), .module = 0 },
             .{ .path = "<generated-field-bytes>", .source = try generated.toOwnedSliceSentinel(allocator, 0), .module = 0 },
         }, &module_failure);
-        const runtime_queries: Services = .{ .tables = services.tables };
+        const runtime_queries: Services = .{ .tables = services.tables, .modules = services.modules };
         var failure: ?interpreter.Diagnostic = null;
         var program = interpreter.Program.initGraphForTarget(
             backing,
@@ -627,7 +627,7 @@ fn compileInputs(
     const runtime_start = source.items.len;
     try source.appendSlice(allocator, runtime_source);
     var failure: ?interpreter.Diagnostic = null;
-    const runtime_queries: Services = .{ .tables = services.tables };
+    const runtime_queries: Services = .{ .tables = services.tables, .modules = services.modules };
     var program = interpreter.Program.initWithConstantHostAndBudget(
         backing,
         try source.toOwnedSliceSentinel(allocator, 0),
@@ -992,6 +992,8 @@ const host_signatures =
     \\variant_field_offset :: (id: u64, variant: u64, index: u64) -> u64 {}
     \\variant_field_type :: (id: u64, variant: u64, index: u64) -> u64 {}
     \\type_name :: (id: u64) -> string {}
+    \\type_module :: (id: u64) -> u64 {}
+    \\module_import_name :: (from_module: u64, to_module: u64) -> ?string {}
     \\find_type :: (name: string) -> ?u64 {}
     \\type_size :: (id: u64) -> u64 {}
     \\type_alignment :: (id: u64) -> u64 {}
@@ -1036,6 +1038,8 @@ const reflection_externals = [_][]const u8{
     "variant_field_offset",
     "variant_field_type",
     "type_name",
+    "type_module",
+    "module_import_name",
     "type_size",
     "type_alignment",
     "wrapped_payload_type",
@@ -1141,6 +1145,8 @@ const Services = struct {
     tables: metadata.Tables,
     generation: ?*Generation = null,
     fallback: ?interpreter.Host = null,
+    /// Graph modules for type_module/module_import_name (0 = standalone).
+    modules: []const Ast.Module = &.{},
 
     fn host(self: *const Services) interpreter.Host {
         return .{ .context = self, .call = call };
@@ -1167,6 +1173,8 @@ const Services = struct {
             variant_field_offset,
             variant_field_type,
             type_name,
+            type_module,
+            module_import_name,
             find_type,
             type_size,
             type_alignment,
@@ -1199,7 +1207,8 @@ const Services = struct {
             .find_type => 1,
             .wrapped_payload_type, .wrapped_payload_offset, .type_tag, .failure_payload_type, .is_integer_type, .is_float_type, .is_bool_type, .is_string_type, .is_record_type, .is_enum_type, .is_optional_type, .is_slice_type, .is_array_type, .is_signed_integer_type, .is_unsigned_integer_type, .is_pointer_type, .array_element, .compile_error => 1,
             .record_type => 0,
-            .field_count, .pointer_pointee, .slice_element, .emit_source, .enum_type, .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .type_name, .type_size, .type_alignment => 1,
+            .field_count, .pointer_pointee, .slice_element, .emit_source, .enum_type, .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .type_name, .type_module, .type_size, .type_alignment => 1,
+            .module_import_name => 2,
             .variant_field_offset, .variant_field_type, .variant_field_name => 3,
             else => 2,
         };
@@ -1266,6 +1275,21 @@ const Services = struct {
         const id = std.math.cast(usize, arguments[0].integer) orelse return error.InvalidHostCall;
         const raw = std.math.cast(u32, id) orelse return error.InvalidHostCall;
         switch (operation) {
+            .type_module => {
+                if (raw <= @backingInt(TypeId.f64)) return .{ .integer = 0 };
+                const descriptor = self.tables.lookup(@fromBackingInt(raw)) orelse return error.InvalidHostCall;
+                return .{ .integer = descriptor.module };
+            },
+            .module_import_name => {
+                const from = std.math.cast(usize, arguments[0].integer) orelse return error.InvalidHostCall;
+                const to = std.math.cast(usize, arguments[1].integer) orelse return error.InvalidHostCall;
+                if (from >= self.modules.len or to >= self.modules.len) return error.InvalidHostCall;
+                if (from == to) return .{ .string = "" };
+                for (self.modules[from].imports) |entry| {
+                    if (entry.module == to) return .{ .string = entry.alias };
+                }
+                return .absent;
+            },
             .is_signed_integer_type, .is_unsigned_integer_type => {
                 const valid = raw <= @backingInt(TypeId.f64) or self.tables.lookup(@fromBackingInt(raw)) != null;
                 if (!valid) return error.InvalidHostCall;

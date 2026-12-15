@@ -12,6 +12,7 @@
 // append_f64), string, nested records/enums, optionals, slices, arrays,
 // single pointers. Fallibles are rejected at compile time via
 // compile_error (see docs/EXPERIMENTS.md).
+import geo;
 import model;
 import std.io;
 import std.strings;
@@ -23,7 +24,7 @@ main :: () -> u64 {
     person := model.Person {
         name: "Ada \"A\" Lovelace",
         age: 36,
-        address: model.Address { city: "Accra", country: "Ghana" },
+        address: geo.Address { city: "Accra", country: "Ghana" },
         email: "ada@example.com",
         tags: tags[0..2],
         scores: [1, 2, 3],
@@ -53,7 +54,7 @@ main :: () -> u64 {
 
 test serializes_nested_record :: () -> bool {
     b := strings.init();
-    model.Address_to_json(model.Address { city: "Accra", country: "Ghana" }, &b);
+    geo.Address_to_json(geo.Address { city: "Accra", country: "Ghana" }, &b);
     return strings.to_string(b) == "{\"city\":\"Accra\",\"country\":\"Ghana\"}";
 }
 
@@ -150,7 +151,7 @@ h_deep_expr :: (expr: Builder, suffix: string) -> Builder {
 // `depth` suffixes generated temporaries (v0/item1/first_2, ...) so nested
 // containers don't collide; each container emission is scoped by an
 // `if true { ... }` block because bare blocks are not statements in Kō.
-h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
+h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64, cur_module: u64) -> void {
     if is_float_type(ty) {
         h_write_string(b, "strings.append_f64(b, f64(");
         h_write_expr(b, expr);
@@ -164,24 +165,38 @@ h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
         return;
     }
     if is_string_type(ty) {
-        h_write_string(b, "append_json_string(b, ");
+        h_write_string(b, "jsonrt.append_json_string(b, ");
         h_write_expr(b, expr);
         h_write_string(b, ");");
         return;
     }
     if is_signed_integer_type(ty) {
-        h_write_string(b, "append_json_i64(b, i64(");
+        h_write_string(b, "jsonrt.append_json_i64(b, i64(");
         h_write_expr(b, expr);
         h_write_string(b, "));");
         return;
     }
     if is_unsigned_integer_type(ty) {
-        h_write_string(b, "append_json_u64(b, u64(");
+        h_write_string(b, "jsonrt.append_json_u64(b, u64(");
         h_write_expr(b, expr);
         h_write_string(b, "));");
         return;
     }
     if is_record_type(ty) || is_enum_type(ty) {
+        target_module := type_module(ty);
+        if target_module != cur_module {
+            if module_import_name(cur_module, target_module) |alias| {
+                h_write_string(b, alias);
+                h_write_string(b, ".");
+            } else {
+                m := h_init();
+                h_write_string(&m, "serialize: type ");
+                h_write_string(&m, type_name(ty));
+                h_write_string(&m, " is in a module not imported by this module");
+                compile_error(bytes_to_string(m.buffer[0..m.len]));
+                return;
+            }
+        }
         h_write_string(b, type_name(ty));
         h_write_string(b, "_to_json(");
         h_write_expr(b, expr);
@@ -197,7 +212,7 @@ h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
         inner := h_init();
         h_write_string(&inner, "v");
         h_append_u64(&inner, depth);
-        h_write_value(b, wrapped_payload_type(ty), inner, depth + 1);
+        h_write_value(b, wrapped_payload_type(ty), inner, depth + 1, cur_module);
         h_write_string(b, " } else { strings.write_string(b, \"null\"); }");
         return;
     }
@@ -223,12 +238,12 @@ h_write_value :: (b: *Builder, ty: u64, expr: Builder, depth: u64) -> void {
         inner := h_init();
         h_write_string(&inner, "item");
         h_append_u64(&inner, depth);
-        h_write_value(b, element_ty, inner, depth + 1);
+        h_write_value(b, element_ty, inner, depth + 1, cur_module);
         h_write_string(b, " } strings.write_string(b, \"]\"); }");
         return;
     }
     if is_pointer_type(ty) {
-        h_write_value(b, pointer_pointee(ty), h_deep_expr(expr, ".*"), depth);
+        h_write_value(b, pointer_pointee(ty), h_deep_expr(expr, ".*"), depth, cur_module);
         return;
     }
     m := h_init();
@@ -267,7 +282,7 @@ type_decl_checked :: (id: u64, count: u64) {
         expr := h_init();
         h_write_string(&expr, "value.");
         h_write_string(&expr, field_name(id, i));
-        h_write_value(&b, field_type(id, i), expr, 0);
+        h_write_value(&b, field_type(id, i), expr, 0, type_module(id));
     }
     h_write_string(&b, "strings.write_string(b, \"}\"); }");
     emit_source(bytes_to_string(b.buffer[0..b.len]));
@@ -312,7 +327,7 @@ enum_decl_checked :: (id: u64, count: u64) {
             h_write_string(&b, "\\\":\");");
             expr := h_init();
             h_write_string(&expr, variant_field_name(id, v, f));
-            h_write_value(&b, variant_field_type(id, v, f), expr, 0);
+            h_write_value(&b, variant_field_type(id, v, f), expr, 0, type_module(id));
         }
         h_write_string(&b, "strings.write_string(b, \"}}\"); },");
     }

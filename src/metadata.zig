@@ -22,6 +22,8 @@ pub const Type = extern struct {
     kind: Kind,
     name: Range = .{},
     members: Range = .{},
+    /// Owning module index (0 for primitives/composites without a home).
+    module: u64 = 0,
     related_type: TypeId = .boolean,
     element_count: u32 = 0,
     /// Type of the failure arm when kind is fallible.
@@ -144,6 +146,7 @@ pub fn emit(allocator: std.mem.Allocator, layout: records.TargetLayout, semantic
             .alignment = @intCast(record.alignment),
             .name = try builder.text(record.name),
             .members = try builder.addFields(record.fields),
+            .module = record.module,
         };
         i += 1;
     }
@@ -163,16 +166,30 @@ pub fn emit(allocator: std.mem.Allocator, layout: records.TargetLayout, semantic
             .alignment = @intCast(item.alignment),
             .name = try builder.text(item.name),
             .members = .{ .start = first, .count = try offset(item.variants.len) },
+            .module = item.module,
             .related_type = item.tag_type,
             .payload_offset = item.payload_offset,
         };
         i += 1;
     }
+    // Composites take their related record/enum's module (0 otherwise).
+    const moduleOfRelated = struct {
+        fn f(sem: records.TypeTable, id: TypeId) u64 {
+            for (sem.records, 0..) |record, index| {
+                if (records.recordId(index) == id) return record.module;
+            }
+            for (sem.enums, 0..) |item, index| {
+                if (records.enumId(index) == id) return item.module;
+            }
+            return 0;
+        }
+    }.f;
     for (semantic.pointers) |pointer| {
         types[i] = .{
             .kind = if (pointer.kind == .single) .single_pointer else .many_pointer,
             .size = layout.pointer_size,
             .alignment = layout.pointer_alignment,
+            .module = moduleOfRelated(semantic, pointer.pointee),
             .related_type = pointer.pointee,
         };
         i += 1;
@@ -182,6 +199,7 @@ pub fn emit(allocator: std.mem.Allocator, layout: records.TargetLayout, semantic
             .kind = .slice,
             .size = 2 * @as(u64, layout.pointer_size),
             .alignment = layout.pointer_alignment,
+            .module = moduleOfRelated(semantic, element),
             .related_type = element,
         };
         i += 1;
@@ -191,6 +209,7 @@ pub fn emit(allocator: std.mem.Allocator, layout: records.TargetLayout, semantic
             .kind = .array,
             .size = array.layout.size,
             .alignment = @intCast(array.layout.alignment),
+            .module = moduleOfRelated(semantic, array.ty.element),
             .related_type = array.ty.element,
             .element_count = array.ty.len,
         };
@@ -201,6 +220,7 @@ pub fn emit(allocator: std.mem.Allocator, layout: records.TargetLayout, semantic
             .kind = if (wrapper.ty.kind == .optional) .optional else .fallible,
             .size = wrapper.size,
             .alignment = @intCast(wrapper.alignment),
+            .module = moduleOfRelated(semantic, wrapper.ty.payload),
             .related_type = wrapper.ty.payload,
             .payload_offset = wrapper.payload_offset,
             .failure_type = if (wrapper.ty.kind == .fallible) .string else .boolean,
