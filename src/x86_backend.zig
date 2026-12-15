@@ -197,6 +197,23 @@ const Emitter = struct {
     refl_field_size_index: ?usize = null,
     refl_field_name_index: ?usize = null,
     refl_alignment_index: ?usize = null,
+    refl_record_type_index: ?usize = null,
+    refl_field_type_index: ?usize = null,
+    refl_pointer_pointee_index: ?usize = null,
+    refl_slice_element_index: ?usize = null,
+    refl_enum_type_index: ?usize = null,
+    refl_enum_size_index: ?usize = null,
+    refl_enum_tag_type_index: ?usize = null,
+    refl_enum_payload_offset_index: ?usize = null,
+    refl_variant_count_index: ?usize = null,
+    refl_variant_field_count_index: ?usize = null,
+    refl_variant_field_offset_index: ?usize = null,
+    refl_variant_field_type_index: ?usize = null,
+    refl_variant_name_index: ?usize = null,
+    refl_wrapped_payload_type_index: ?usize = null,
+    refl_wrapped_payload_offset_index: ?usize = null,
+    refl_type_tag_index: ?usize = null,
+    refl_failure_payload_type_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -249,6 +266,23 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "field_size")) return self.refl_field_size_index;
         if (std.mem.eql(u8, name, "field_name")) return self.refl_field_name_index;
         if (std.mem.eql(u8, name, "type_alignment")) return self.refl_alignment_index;
+        if (std.mem.eql(u8, name, "record_type")) return self.refl_record_type_index;
+        if (std.mem.eql(u8, name, "field_type")) return self.refl_field_type_index;
+        if (std.mem.eql(u8, name, "pointer_pointee")) return self.refl_pointer_pointee_index;
+        if (std.mem.eql(u8, name, "slice_element")) return self.refl_slice_element_index;
+        if (std.mem.eql(u8, name, "enum_type")) return self.refl_enum_type_index;
+        if (std.mem.eql(u8, name, "enum_size")) return self.refl_enum_size_index;
+        if (std.mem.eql(u8, name, "enum_tag_type")) return self.refl_enum_tag_type_index;
+        if (std.mem.eql(u8, name, "enum_payload_offset")) return self.refl_enum_payload_offset_index;
+        if (std.mem.eql(u8, name, "variant_count")) return self.refl_variant_count_index;
+        if (std.mem.eql(u8, name, "variant_field_count")) return self.refl_variant_field_count_index;
+        if (std.mem.eql(u8, name, "variant_field_offset")) return self.refl_variant_field_offset_index;
+        if (std.mem.eql(u8, name, "variant_field_type")) return self.refl_variant_field_type_index;
+        if (std.mem.eql(u8, name, "variant_name")) return self.refl_variant_name_index;
+        if (std.mem.eql(u8, name, "wrapped_payload_type")) return self.refl_wrapped_payload_type_index;
+        if (std.mem.eql(u8, name, "wrapped_payload_offset")) return self.refl_wrapped_payload_offset_index;
+        if (std.mem.eql(u8, name, "type_tag")) return self.refl_type_tag_index;
+        if (std.mem.eql(u8, name, "failure_payload_type")) return self.refl_failure_payload_type_index;
         return null;
     }
 
@@ -389,6 +423,27 @@ var refl_fields_off: u32 = 0;
 var refl_string_off: u32 = 0;
 var refl_named_count: u64 = 0;
 var refl_total_count: u64 = 0;
+var refl_kinds_off: u32 = 0;
+var refl_related_off: u32 = 0;
+var refl_failure_off: u32 = 0;
+var refl_tagtypes_off: u32 = 0;
+var refl_payload_offs_off: u32 = 0;
+var refl_var_starts_off: u32 = 0;
+var refl_var_counts_off: u32 = 0;
+var refl_var_names_off: u32 = 0;
+var refl_field_types_off: u32 = 0;
+var refl_blob_off: u32 = 0;
+var refl_invalid_hostcall_off: u32 = 0;
+var refl_records_end: u64 = 0;
+var refl_enums_end: u64 = 0;
+var refl_pointers_end: u64 = 0;
+var refl_slices_end: u64 = 0;
+var refl_arrays_end: u64 = 0;
+var refl_enum_count: u64 = 0;
+var refl_pointer_count: u64 = 0;
+var refl_slice_count: u64 = 0;
+var refl_array_count: u64 = 0;
+var refl_wrapper_count: u64 = 0;
 
 const libc_names = [_][]const u8{ "fopen", "fseek", "ftell", "fread", "fwrite", "fclose", "memchr", "strlen" };
 
@@ -2559,7 +2614,33 @@ fn genPrintExt(emitter: *const Emitter, fd: u32) EmitError!FuncCode {
     return gen.code;
 }
 
-const ReflectionOp = enum { find_type, type_name, type_size, field_count, field_offset, field_size, field_name, type_alignment };
+const ReflectionOp = enum {
+    find_type,
+    type_name,
+    type_size,
+    field_count,
+    field_offset,
+    field_size,
+    field_name,
+    type_alignment,
+    record_type,
+    field_type,
+    pointer_pointee,
+    slice_element,
+    enum_type,
+    enum_size,
+    enum_tag_type,
+    enum_payload_offset,
+    variant_count,
+    variant_field_count,
+    variant_field_offset,
+    variant_field_type,
+    variant_name,
+    wrapped_payload_type,
+    wrapped_payload_offset,
+    type_tag,
+    failure_payload_type,
+};
 
 fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
     var needs: std.EnumSet(ReflectionOp) = .empty;
@@ -2570,6 +2651,73 @@ fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
         if (std.meta.stringToEnum(ReflectionOp, spelling)) |op| needs.insert(op);
     }
     return needs;
+}
+
+/// Translate a host TypeId (in `id_reg`) to its sequential index in
+/// `tables.types`, landing in rax. Mirrors metadata.Tables.lookup ranges.
+/// Invalid ids trap with "invalid host call" (host returns InvalidHostCall).
+fn emitTranslateId(gen: *FuncGen, id_reg: Reg) EmitError!void {
+    const done_label = gen.next_label;
+    gen.next_label += 1;
+    const string_label = gen.next_label;
+    gen.next_label += 1;
+    const enum_label = gen.next_label;
+    gen.next_label += 1;
+    const pointer_label = gen.next_label;
+    gen.next_label += 1;
+    const slice_label = gen.next_label;
+    gen.next_label += 1;
+    const array_label = gen.next_label;
+    gen.next_label += 1;
+    const wrapper_label = gen.next_label;
+    gen.next_label += 1;
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
+    const allocator = gen.emitter.allocator;
+
+    const bases = [_]struct { base: u64, count: u64, label: u32, seq_base: u64 }{
+        .{ .base = records.enum_base, .count = refl_enum_count, .label = enum_label, .seq_base = refl_records_end },
+        .{ .base = records.pointer_base, .count = refl_pointer_count, .label = pointer_label, .seq_base = refl_enums_end },
+        .{ .base = records.slice_base, .count = refl_slice_count, .label = slice_label, .seq_base = refl_pointers_end },
+        .{ .base = records.array_base, .count = refl_array_count, .label = array_label, .seq_base = refl_slices_end },
+        .{ .base = records.wrapper_base, .count = refl_wrapper_count, .label = wrapper_label, .seq_base = refl_arrays_end },
+    };
+    const cmpImm = struct {
+        fn call(g: *FuncGen, imm: u64) EmitError!void {
+            try g.movRegImm(.rcx, imm);
+            try g.cmpReg(.rax, .rcx);
+        }
+    };
+    try gen.movRegReg(.rax, id_reg);
+    try cmpImm.call(gen, @backingInt(records.TypeId.string));
+    try gen.jccPatch(0x4, .label, string_label); // je
+    try cmpImm.call(gen, refl_records_end);
+    try gen.jccPatch(0x2, .label, done_label); // jb primitives+records: seq == id
+    for (bases, 0..) |cat, i| {
+        try cmpImm.call(gen, cat.base);
+        try gen.jccPatch(0x2, .label, trap_label); // jb below base (gap) -> trap... first cat handles enum; others reached only if >= prev ranges
+        try cmpImm.call(gen, cat.base + cat.count);
+        try gen.jccPatch(0x2, .label, cat.label); // jb in range
+        _ = i;
+    }
+    try gen.jmpPatch(.label, trap_label);
+    for (bases) |cat| {
+        try gen.code.labels.put(allocator, cat.label, gen.pos());
+        try gen.movRegImm(.rcx, cat.base);
+        try gen.regReg(0x29, .rax, .rcx);
+        try gen.movRegImm(.rcx, cat.seq_base);
+        try gen.regReg(0x01, .rax, .rcx);
+        try gen.jmpPatch(.label, done_label);
+    }
+    try gen.code.labels.put(allocator, string_label, gen.pos());
+    try gen.movRegImm(.rax, refl_total_count - 1);
+    try gen.jmpPatch(.label, done_label);
+    try gen.code.labels.put(allocator, trap_label, gen.pos());
+    try gen.leaRodata(.rsi, refl_invalid_hostcall_off);
+    try gen.movRegImm(.rdx, 17);
+    try gen.callPatch(.trap_call, 0);
+    try gen.b(0xc3);
+    try gen.code.labels.put(allocator, done_label, gen.pos());
 }
 
 /// rax = [rax_base + idx*8] where rax_base currently holds the table base
@@ -2616,8 +2764,16 @@ fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
     try gen.callPatch(.memcmp_call, 0);
     try gen.testReg(.rax);
     try gen.jccPatch(0x5, .label, next_label); // jne bytes differ
-    // found: tag=1, payload=i
-    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .r14);
+    // found: tag=1, payload = host TypeId for sequential index r14
+    // (primitives/records are identity; enums shift by enum_base-records_end).
+    try gen.movRegReg(.rax, .r14);
+    try gen.movRegImm(.rcx, refl_records_end);
+    try gen.cmpReg(.rax, .rcx);
+    try gen.jccPatch(0x2, .label, 90); // jb identity (label 90 allocated below via put)
+    try gen.movRegImm(.rcx, records.enum_base - refl_records_end);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.code.labels.put(emitter.allocator, 90, gen.pos());
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
     try gen.movRegImm(.rcx, 1);
     try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
     try gen.jmpPatch(.label, done_label);
@@ -2635,7 +2791,7 @@ fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
     try gen.callPatch(.memcmp_call, 0);
     try gen.testReg(.rax);
     try gen.jccPatch(0x5, .label, done_label);
-    try gen.movRegImm(.rax, refl_total_count - 1);
+    try gen.movRegImm(.rax, @backingInt(records.TypeId.string));
     try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
     try gen.movRegImm(.rcx, 1);
     try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
@@ -2655,7 +2811,8 @@ fn genReflFindType(emitter: *const Emitter) EmitError!FuncCode {
 fn genReflName(emitter: *const Emitter, names: u32, data: u32, field: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     // The hidden result pointer takes rdi, so id and field index arrive in rsi and rdx.
-    try gen.movRegReg(.rcx, .rsi);
+    try emitTranslateId(&gen, .rsi);
+    try gen.movRegReg(.rcx, .rax);
     if (field) {
         try gen.leaRodata(.rax, refl_starts_off);
         try loadIdx8(&gen);
@@ -2672,23 +2829,27 @@ fn genReflName(emitter: *const Emitter, names: u32, data: u32, field: bool) Emit
     try gen.storeBaseDisp(.rdi, 0, .rax);
     try gen.storeBaseDisp(.rdi, 8, .rdx);
     try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
     return gen.code;
 }
 
 fn genReflArrayLoad(emitter: *const Emitter, rodata_off: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
-    // rax = table[id] with id in rdi -> rcx.
-    try gen.movRegReg(.rcx, .rdi);
+    // rax = table[seq(id)] with host id in rdi translated first.
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.rcx, .rax);
     try gen.leaRodata(.rax, rodata_off);
     try loadIdx8(&gen);
     try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
     return gen.code;
 }
 
 fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
-    // rcx=id; rax=starts[id]; rax+=idx(rsi); rcx=fields; rax=[rcx+rax*8]
-    try gen.movRegReg(.rcx, .rdi);
+    // seq(id) -> starts[seq] + idx(rsi); load table entry.
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.rcx, .rax);
     try gen.leaRodata(.rax, refl_starts_off);
     try loadIdx8(&gen);
     try gen.regReg(0x01, .rax, .rsi);
@@ -2696,6 +2857,7 @@ fn genReflFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
     // mov rax, [rcx+rax*8]: 48 8B 04 C1
     try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc1 });
     try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
     return gen.code;
 }
 
@@ -2799,6 +2961,216 @@ fn genPrintF64(emitter: *const Emitter) EmitError!FuncCode {
     try gen.leaRodata(.rsi, rodata_offsets[@backingInt(TrapKind.overflow)]);
     try gen.movRegImm(.rdx, 8);
     try gen.callPatch(.trap_call, 0);
+    try gen.bs(&.{ 0xc9, 0xc3 });
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+    return gen.code;
+}
+
+fn emitTrapInvalidHostCall(gen: *FuncGen, trap_label: u32, done_label: u32) EmitError!void {
+    try gen.jmpPatch(.label, trap_label);
+    try gen.code.labels.put(gen.emitter.allocator, trap_label, gen.pos());
+    try gen.leaRodata(.rsi, refl_invalid_hostcall_off);
+    try gen.movRegImm(.rdx, 17);
+    try gen.callPatch(.trap_call, 0);
+    try gen.b(0xc3);
+    try gen.code.labels.put(gen.emitter.allocator, done_label, gen.pos());
+}
+
+/// Kind-gated single-array load: rax = table[seq(id)] after translating id
+/// in rdi and checking kind in `kinds` (metadata.Kind ordinals).
+fn genReflKindLoad(emitter: *const Emitter, table: u32, kinds: []const u32) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
+    const done_label = gen.next_label;
+    gen.next_label += 1;
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.r10, .rax); // seq preserved across kind load
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_kinds_off);
+    try loadIdx8(&gen);
+    for (kinds, 0..) |kind, i| {
+        try gen.movRegImm(.rcx, kind);
+        try gen.cmpReg(.rax, .rcx);
+        if (i + 1 < kinds.len) {
+            const next_label = gen.next_label;
+            gen.next_label += 1;
+            try gen.jccPatch(0x5, .label, next_label); // jne next kind
+            try gen.jmpPatch(.label, done_label);
+            try gen.code.labels.put(emitter.allocator, next_label, gen.pos());
+        }
+    }
+    try gen.movRegImm(.rcx, kinds[kinds.len - 1]);
+    try gen.cmpReg(.rax, .rcx);
+    try gen.jccPatch(0x5, .label, trap_label); // jne trap
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.movRegReg(.rcx, .r10);
+    try gen.leaRodata(.rax, table);
+    try loadIdx8(&gen);
+    try gen.b(0xc3);
+    try emitTrapInvalidBlock(&gen, trap_label);
+    return gen.code;
+}
+
+fn resolveLabelPatches(gen: *FuncGen) EmitError!void {
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse return error.InvalidIr;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+}
+
+fn emitTrapInvalidBlock(gen: *FuncGen, trap_label: u32) EmitError!void {
+    try gen.b(0xc3);
+    try gen.code.labels.put(gen.emitter.allocator, trap_label, gen.pos());
+    try gen.leaRodata(.rsi, refl_invalid_hostcall_off);
+    try gen.movRegImm(.rdx, 17);
+    try gen.callPatch(.trap_call, 0);
+    try gen.b(0xc3);
+    for (gen.code.patches.items) |*patch| {
+        if (patch.kind != .label) continue;
+        const target_pos = gen.code.labels.get(patch.target) orelse continue;
+        const disp: i32 = @intCast(@as(i64, target_pos) - (@as(i64, patch.pos) + 4));
+        std.mem.writeInt(i32, gen.code.bytes.items[patch.pos..][0..4], disp, .little);
+    }
+}
+
+fn genReflRecordType(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    if (refl_records_end == @backingInt(records.TypeId.record)) {
+        try gen.leaRodata(.rsi, refl_invalid_hostcall_off);
+        try gen.movRegImm(.rdx, 17);
+        try gen.callPatch(.trap_call, 0);
+    } else {
+        try gen.movRegImm(.rax, @backingInt(records.TypeId.record));
+    }
+    try gen.b(0xc3);
+    return gen.code;
+}
+
+fn genReflEnumType(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const trap_label = gen.next_label;
+    gen.next_label += 1;
+    try gen.movRegImm(.rcx, refl_enum_count);
+    try gen.cmpReg(.rdi, .rcx);
+    try gen.jccPatch(0x3, .label, trap_label); // jae trap
+    try gen.movRegReg(.rax, .rdi);
+    try gen.movRegImm(.rcx, records.enum_base);
+    try gen.regReg(0x01, .rax, .rcx);
+    try gen.b(0xc3);
+    try emitTrapInvalidBlock(&gen, trap_label);
+    return gen.code;
+}
+
+/// Variant field load: rax = table[variant_fields_start + index] where
+/// variant identity comes from (id=v0 rdi, variant rsi, index rdx).
+fn genReflVariantFieldLoad(emitter: *const Emitter, table: u32) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_starts_off);
+    try loadIdx8(&gen); // rax = members.start (first variant seq)
+    try gen.regReg(0x01, .rax, .rsi); // + variant
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_var_starts_off);
+    try loadIdx8(&gen); // rax = variant fields.start
+    try gen.regReg(0x01, .rax, .rdx); // + index
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, table);
+    try gen.bs(&.{ 0x48, 0x8b, 0x04, 0xc8 }); // mov rax, [rax+rcx*8]
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
+fn genReflVariantFieldCount(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_starts_off);
+    try loadIdx8(&gen);
+    try gen.regReg(0x01, .rax, .rsi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_var_counts_off);
+    try loadIdx8(&gen);
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
+fn genReflVariantName(emitter: *const Emitter) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    // sret=rdi, id=rsi, variant=rdx. Header from refl_var_names entry.
+    try emitTranslateId(&gen, .rsi);
+    try gen.movRegReg(.rcx, .rax);
+    try gen.leaRodata(.rax, refl_starts_off);
+    try loadIdx8(&gen);
+    try gen.regReg(0x01, .rax, .rdx);
+    try gen.scaleReg(.rax, 16);
+    try gen.leaRodata(.rcx, refl_var_names_off);
+    try gen.regReg(0x01, .rcx, .rax);
+    try gen.loadBaseDisp(.rdx, .rcx, 8);
+    try gen.loadBaseDisp(.rax, .rcx, 0);
+    try gen.leaRodata(.rcx, refl_blob_off);
+    try gen.regReg(0x01, .rcx, .rax);
+    try gen.storeBaseDisp(.rdi, 0, .rcx);
+    try gen.storeBaseDisp(.rdi, 8, .rdx);
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
+/// ?u64-returning lookups (type_tag / failure_payload_type) over sret.
+/// mode: 0 = tag type table (absent on sentinel), 1 = fallible failure type.
+fn genReflOptionalLookup(emitter: *const Emitter, mode: u8) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const layout = try emitter.wrapperLayout(.{ .optional = .{ .integer = .u64 } });
+    const done_label = gen.next_label;
+    gen.next_label += 1;
+    try gen.b(0x55);
+    try gen.bs(&.{ 0x48, 0x89, 0xe5 });
+    try gen.b(0x53); // push rbx (sret)
+    try gen.bs(&.{ 0x48, 0x83, 0xec, 0x08 });
+    try gen.movRegReg(.rbx, .rdi);
+    // Translate first (memset setup clobbers rsi), keep seq in r12.
+    try emitTranslateId(&gen, .rsi);
+    try gen.movRegReg(.r12, .rax);
+    try gen.movRegReg(.rdi, .rbx);
+    try gen.xorZero(.rsi);
+    try gen.movRegImm(.rdx, layout.size);
+    try gen.callPatch(.memset_call, 0);
+    if (mode == 0) {
+        try gen.movRegReg(.rcx, .r12);
+        try gen.leaRodata(.rax, refl_tagtypes_off);
+        try loadIdx8(&gen);
+        try gen.movRegImm(.rcx, @bitCast(@as(i64, -1)));
+        try gen.cmpReg(.rax, .rcx);
+        try gen.jccPatch(0x4, .label, done_label); // je absent
+    } else {
+        // kind must be fallible (7); otherwise absent.
+        try gen.movRegReg(.rcx, .r12);
+        try gen.leaRodata(.rax, refl_kinds_off);
+        try loadIdx8(&gen);
+        try gen.movRegImm(.rcx, 7);
+        try gen.cmpReg(.rax, .rcx);
+        try gen.jccPatch(0x5, .label, done_label); // jne absent
+        try gen.movRegReg(.rcx, .r12);
+        try gen.leaRodata(.rax, refl_failure_off);
+        try loadIdx8(&gen);
+    }
+    try gen.storeBaseDisp(.rbx, @intCast(layout.payload_offset), .rax);
+    try gen.movRegImm(.rcx, 1);
+    try gen.storeTypedBase(.rbx, 0, .{ .integer = .u8 }, .rcx);
+    try gen.code.labels.put(emitter.allocator, done_label, gen.pos());
+    try gen.bs(&.{ 0x48, 0x83, 0xc4, 0x08 });
+    try gen.b(0x5b);
     try gen.bs(&.{ 0xc9, 0xc3 });
     for (gen.code.patches.items) |*patch| {
         if (patch.kind != .label) continue;
@@ -3134,6 +3506,31 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         emitter.refl_alignment_index = next_helper;
         next_helper += 1;
     }
+    const refl_assign = [_]struct { op: ReflectionOp, field: *?usize }{
+        .{ .op = .record_type, .field = &emitter.refl_record_type_index },
+        .{ .op = .field_type, .field = &emitter.refl_field_type_index },
+        .{ .op = .pointer_pointee, .field = &emitter.refl_pointer_pointee_index },
+        .{ .op = .slice_element, .field = &emitter.refl_slice_element_index },
+        .{ .op = .enum_type, .field = &emitter.refl_enum_type_index },
+        .{ .op = .enum_size, .field = &emitter.refl_enum_size_index },
+        .{ .op = .enum_tag_type, .field = &emitter.refl_enum_tag_type_index },
+        .{ .op = .enum_payload_offset, .field = &emitter.refl_enum_payload_offset_index },
+        .{ .op = .variant_count, .field = &emitter.refl_variant_count_index },
+        .{ .op = .variant_field_count, .field = &emitter.refl_variant_field_count_index },
+        .{ .op = .variant_field_offset, .field = &emitter.refl_variant_field_offset_index },
+        .{ .op = .variant_field_type, .field = &emitter.refl_variant_field_type_index },
+        .{ .op = .variant_name, .field = &emitter.refl_variant_name_index },
+        .{ .op = .wrapped_payload_type, .field = &emitter.refl_wrapped_payload_type_index },
+        .{ .op = .wrapped_payload_offset, .field = &emitter.refl_wrapped_payload_offset_index },
+        .{ .op = .type_tag, .field = &emitter.refl_type_tag_index },
+        .{ .op = .failure_payload_type, .field = &emitter.refl_failure_payload_type_index },
+    };
+    for (refl_assign) |entry| {
+        if (refl_needs.contains(entry.op)) {
+            entry.field.* = next_helper;
+            next_helper += 1;
+        }
+    }
     var field_sizes: u32 = 0;
     var field_names: u32 = 0;
     var field_data: u32 = 0;
@@ -3186,8 +3583,9 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
             for (tables.fields) |field| try encoded.appendSlice(sa, std.mem.asBytes(&field.size));
             field_sizes = try emitter.appendRodata(encoded.items);
         }
+        refl_blob_off = try emitter.appendRodata(tables.names);
+        field_data = refl_blob_off;
         if (refl_needs.contains(.field_name)) {
-            field_data = try emitter.appendRodata(tables.names);
             encoded.clearRetainingCapacity();
             for (tables.fields) |field| {
                 const entry = [2]u64{ field.name.start, field.name.count };
@@ -3204,6 +3602,68 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
             alignments = try emitter.appendRodata(encoded.items);
         }
         refl_string_off = try emitter.appendRodata("string");
+        refl_invalid_hostcall_off = try emitter.appendRodata("invalid host call");
+        refl_records_end = @backingInt(records.TypeId.record) + tables.record_count;
+        refl_enums_end = refl_records_end + tables.enum_count;
+        refl_pointers_end = refl_enums_end + tables.pointer_count;
+        refl_slices_end = refl_pointers_end + tables.slice_count;
+        refl_arrays_end = refl_slices_end + tables.array_count;
+        refl_enum_count = tables.enum_count;
+        refl_pointer_count = tables.pointer_count;
+        refl_slice_count = tables.slice_count;
+        refl_array_count = tables.array_count;
+        refl_wrapper_count = tables.wrapper_count;
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const kind64: u64 = @backingInt(ty.kind);
+            try encoded.appendSlice(sa, std.mem.asBytes(&kind64));
+        }
+        refl_kinds_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const related: u64 = @backingInt(ty.related_type);
+            try encoded.appendSlice(sa, std.mem.asBytes(&related));
+        }
+        refl_related_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const failure: u64 = @backingInt(ty.failure_type);
+            try encoded.appendSlice(sa, std.mem.asBytes(&failure));
+        }
+        refl_failure_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| {
+            const tag: u64 = if (ty.tagType()) |tag_id| @backingInt(tag_id) else std.math.maxInt(u64);
+            try encoded.appendSlice(sa, std.mem.asBytes(&tag));
+        }
+        refl_tagtypes_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.types) |ty| try encoded.appendSlice(sa, std.mem.asBytes(&ty.payload_offset));
+        refl_payload_offs_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.variants) |variant| {
+            const start64: u64 = variant.fields.start;
+            try encoded.appendSlice(sa, std.mem.asBytes(&start64));
+        }
+        refl_var_starts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.variants) |variant| {
+            const count64: u64 = variant.fields.count;
+            try encoded.appendSlice(sa, std.mem.asBytes(&count64));
+        }
+        refl_var_counts_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.variants) |variant| {
+            const entry = [2]u64{ variant.name.start, variant.name.count };
+            try encoded.appendSlice(sa, std.mem.asBytes(&entry));
+        }
+        refl_var_names_off = try emitter.appendRodata(encoded.items);
+        encoded.clearRetainingCapacity();
+        for (tables.fields) |field| {
+            const field_ty: u64 = @backingInt(field.type_id);
+            try encoded.appendSlice(sa, std.mem.asBytes(&field_ty));
+        }
+        refl_field_types_off = try emitter.appendRodata(encoded.items);
     }
 
     // Rodata layout (owned by the emitter so codegen can append literals).
@@ -3279,6 +3739,23 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_field_size_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, field_sizes));
     if (emitter.refl_field_name_index != null) try funcs.append(allocator, try genReflName(&emitter, field_names, field_data, true));
     if (emitter.refl_alignment_index != null) try funcs.append(allocator, try genReflArrayLoad(&emitter, alignments));
+    if (emitter.refl_record_type_index != null) try funcs.append(allocator, try genReflRecordType(&emitter));
+    if (emitter.refl_field_type_index != null) try funcs.append(allocator, try genReflFieldLoad(&emitter, refl_field_types_off));
+    if (emitter.refl_pointer_pointee_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{ 3, 4 }));
+    if (emitter.refl_slice_element_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{5}));
+    if (emitter.refl_enum_type_index != null) try funcs.append(allocator, try genReflEnumType(&emitter));
+    if (emitter.refl_enum_size_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_sizes_off, &.{2}));
+    if (emitter.refl_enum_tag_type_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{2}));
+    if (emitter.refl_enum_payload_offset_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_payload_offs_off, &.{2}));
+    if (emitter.refl_variant_count_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_counts_off, &.{2}));
+    if (emitter.refl_variant_field_count_index != null) try funcs.append(allocator, try genReflVariantFieldCount(&emitter));
+    if (emitter.refl_variant_field_offset_index != null) try funcs.append(allocator, try genReflVariantFieldLoad(&emitter, refl_fields_off));
+    if (emitter.refl_variant_field_type_index != null) try funcs.append(allocator, try genReflVariantFieldLoad(&emitter, refl_field_types_off));
+    if (emitter.refl_variant_name_index != null) try funcs.append(allocator, try genReflVariantName(&emitter));
+    if (emitter.refl_wrapped_payload_type_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_related_off, &.{ 6, 7 }));
+    if (emitter.refl_wrapped_payload_offset_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_payload_offs_off, &.{ 6, 7 }));
+    if (emitter.refl_type_tag_index != null) try funcs.append(allocator, try genReflOptionalLookup(&emitter, 0));
+    if (emitter.refl_failure_payload_type_index != null) try funcs.append(allocator, try genReflOptionalLookup(&emitter, 1));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -3380,6 +3857,23 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_field_size", .idx = emitter.refl_field_size_index },
         .{ .name = "ko_ext_field_name", .idx = emitter.refl_field_name_index },
         .{ .name = "ko_ext_type_alignment", .idx = emitter.refl_alignment_index },
+        .{ .name = "ko_ext_record_type", .idx = emitter.refl_record_type_index },
+        .{ .name = "ko_ext_field_type", .idx = emitter.refl_field_type_index },
+        .{ .name = "ko_ext_pointer_pointee", .idx = emitter.refl_pointer_pointee_index },
+        .{ .name = "ko_ext_slice_element", .idx = emitter.refl_slice_element_index },
+        .{ .name = "ko_ext_enum_type", .idx = emitter.refl_enum_type_index },
+        .{ .name = "ko_ext_enum_size", .idx = emitter.refl_enum_size_index },
+        .{ .name = "ko_ext_enum_tag_type", .idx = emitter.refl_enum_tag_type_index },
+        .{ .name = "ko_ext_enum_payload_offset", .idx = emitter.refl_enum_payload_offset_index },
+        .{ .name = "ko_ext_variant_count", .idx = emitter.refl_variant_count_index },
+        .{ .name = "ko_ext_variant_field_count", .idx = emitter.refl_variant_field_count_index },
+        .{ .name = "ko_ext_variant_field_offset", .idx = emitter.refl_variant_field_offset_index },
+        .{ .name = "ko_ext_variant_field_type", .idx = emitter.refl_variant_field_type_index },
+        .{ .name = "ko_ext_variant_name", .idx = emitter.refl_variant_name_index },
+        .{ .name = "ko_ext_wrapped_payload_type", .idx = emitter.refl_wrapped_payload_type_index },
+        .{ .name = "ko_ext_wrapped_payload_offset", .idx = emitter.refl_wrapped_payload_offset_index },
+        .{ .name = "ko_ext_type_tag", .idx = emitter.refl_type_tag_index },
+        .{ .name = "ko_ext_failure_payload_type", .idx = emitter.refl_failure_payload_type_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;
@@ -3906,6 +4400,48 @@ test "x86 emission runs read_text and write_text natively" {
     const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "ko_x86_write_test.txt", allocator, .limited(64));
     defer allocator.free(written);
     try std.testing.expectEqualStrings("hello", written);
+}
+
+test "x86 emission defines the remaining reflection lookups natively" {
+    // Host-id semantics: enum ids are enum_base-based, record ids start at
+    // TypeId.record (11), primitive ids are the TypeId backing values.
+    try expectX86(std.testing.allocator,
+        \\extern record_type :: () -> u64;
+        \\extern find_type :: (name: string) -> ?u64;
+        \\extern variant_count :: (id: u64) -> u64;
+        \\extern variant_field_type :: (id: u64, variant: u64, index: u64) -> u64;
+        \\extern enum_type :: (index: u64) -> u64;
+        \\extern pointer_pointee :: (id: u64) -> u64;
+        \\extern slice_element :: (id: u64) -> u64;
+        \\extern field_type :: (id: u64, index: u64) -> u64;
+        \\extern wrapped_payload_type :: (id: u64) -> u64;
+        \\extern wrapped_payload_offset :: (id: u64) -> u64;
+        \\extern type_tag :: (id: u64) -> ?u64;
+        \\extern failure_payload_type :: (id: u64) -> ?u64;
+        \\Color :: enum { Red, Pair(first: u64, second: u64) }
+        \\Node :: struct { next: *Node, items: []u64, maybe: ?u64, result: !u64 }
+        \\main :: () -> u64 {
+        \\    total: u64 = record_type();
+        \\    if find_type("Color") |cid| {
+        \\        if enum_type(0) != cid { return 0; }
+        \\        total += variant_count(cid) * 100;
+        \\        total += variant_field_type(cid, 1, 0) * 10;
+        \\        if type_tag(cid) |tag| { total += 0; } else { return 0; }
+        \\    } else { return 0; }
+        \\    if find_type("Node") |nid| {
+        \\        total += pointer_pointee(field_type(nid, 0));
+        \\        total += slice_element(field_type(nid, 1));
+        \\        maybe_ty := field_type(nid, 2);
+        \\        total += wrapped_payload_type(maybe_ty) * 1000;
+        \\        total += wrapped_payload_offset(maybe_ty) * 100000;
+        \\        if type_tag(maybe_ty) |tag| { total += tag * 10000000; } else { return 0; }
+        \\        if failure_payload_type(field_type(nid, 3)) |fid| {
+        \\            if fid != 1073741823 { return 0; }
+        \\        } else { return 0; }
+        \\    } else { return 0; }
+        \\    return total;
+        \\}
+    , null, "50808310\n");
 }
 
 test "x86 emission traps checked overflow and division by zero" {
