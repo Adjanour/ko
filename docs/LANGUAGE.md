@@ -687,9 +687,15 @@ match row {
 }
 ```
 
-The checker supports matches over closed enums and requires them to be
-exhaustive. Guards constrain when an arm matches, so a guarded arm alone
-does not cover its pattern.
+The checker supports matches over closed enums and integers and requires
+them to be exhaustive. Guards constrain when an arm matches, so a guarded
+arm alone does not cover its pattern.
+
+Integer matches use literal and range patterns (see Patterns below);
+exhaustiveness over integers requires a `_` arm unless every value is
+enumerated. There is no separate `switch` statement: `match` in statement
+position (block arms) covers that role, and range patterns cover
+threshold dispatch that would otherwise need `else if` chains.
 
 ---
 
@@ -700,8 +706,11 @@ pattern ::=
       "_"
     | literal
     | "-" NUMBER
+    | range_literal ".." range_literal
     | IDENT
     | "." IDENT ( "(" pattern_list? ")" )?
+
+range_literal ::= NUMBER | CHAR | "-" NUMBER
 
 pattern_list ::= pattern ( "," pattern )* ","?
 ```
@@ -720,6 +729,25 @@ An enum variant requires a leading dot:
 ```
 
 This avoids ambiguity between bindings and variant names.
+
+A range pattern matches integers `low <= value < high` (same exclusive-end
+semantics as range expressions). Bounds are integer or character literals
+and must satisfy `low < high`. Range patterns work at the top level of an
+integer match and nested as enum payload patterns:
+
+```ko
+match score {
+    90..101 => "A",
+    80..90 => "B",
+    _ => "F",
+}
+
+match c {
+    '0'..'9' => digit(c),
+    'a'..'z' => lower(c),
+    _ => other(c),
+}
+```
 
 ---
 

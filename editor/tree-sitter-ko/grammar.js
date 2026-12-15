@@ -46,7 +46,7 @@ module.exports = grammar({
     while_statement: $ => seq('while', $.expression, optional(prec.dynamic(1, seq('|', choice($.identifier, '_'), '|'))), $.block),
     for_statement: $ => seq('for', $.identifier, repeat(seq(',', $.identifier)), 'in', $.expression, $.block),
 
-    pattern: $ => choice($.identifier, $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
+    pattern: $ => choice($.identifier, seq(choice($.number, $.character, seq('-', $.number)), '..', choice($.number, $.character, seq('-', $.number))), $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
     return_statement: $ => seq('return', optional($.expression), ';'),
     defer_statement: $ => seq('defer', $.statement),
     break_statement: $ => seq('break', ';'),

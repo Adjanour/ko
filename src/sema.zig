@@ -653,6 +653,7 @@ pub const ScalarDiagnostic = struct {
         expected_numeric,
         defer_control_transfer,
         local_reference_escape,
+        invalid_range_pattern,
     },
     expected: ?ScalarType = null,
     actual: ?ScalarType = null,
@@ -2036,6 +2037,16 @@ const ScalarChecker = struct {
                 }
                 return self.fail(node, .unknown_variant);
             },
+            .pattern_range => {
+                if (ty != .integer) return self.fail(node, .expected_integer);
+                const lo_node, const hi_node = self.forest.pair(node);
+                try self.checkPattern(lo_node, ty);
+                try self.checkPattern(hi_node, ty);
+                const lo = self.constants.?[lo_node.file][lo_node.index].?.integer;
+                const hi = self.constants.?[hi_node.file][hi_node.index].?.integer;
+                if (lo >= hi) return self.fail(node, .invalid_range_pattern);
+                return;
+            },
             .pattern_literal, .pattern_negative_number => {
                 const literal = if (tag == .pattern_negative_number) self.forest.child(node) else node;
                 const token = self.forest.mainToken(literal);
@@ -2106,7 +2117,13 @@ const ScalarChecker = struct {
                         .default => false,
                         .variant => |variant| checker.field_indices.?[pattern.file][pattern.index].? == variant,
                         .boolean => |value| std.mem.eql(u8, checker.spelling(pattern), if (value) "true" else "false"),
-                        .integer => |value| checker.constants.?[pattern.file][pattern.index].?.integer == value,
+                        .integer => |value| blk: {
+                            // Range patterns cover intervals, not single
+                            // constructors: they never satisfy exhaustion
+                            // for one value (a wildcard is still required).
+                            if (checker.forest.tag(pattern) == .pattern_range) break :blk false;
+                            break :blk checker.constants.?[pattern.file][pattern.index].?.integer == value;
+                        },
                     };
                     if (!matches) continue;
                     explicit = true;
@@ -2173,8 +2190,10 @@ const ScalarChecker = struct {
                     var literals: std.AutoHashMapUnmanaged(i128, void) = .empty;
                     defer literals.deinit(allocator);
                     for (0..matrix.rows) |index| {
-                        if (matrix.cells[index * columns.len]) |pattern|
+                        if (matrix.cells[index * columns.len]) |pattern| {
+                            if (self.checker.forest.tag(pattern) == .pattern_range) continue;
                             try literals.put(allocator, self.checker.constants.?[pattern.file][pattern.index].?.integer, {});
+                        }
                     }
                     if (literals.count() != cardinality) return false;
                     var values = literals.keyIterator();
@@ -2191,7 +2210,7 @@ const ScalarChecker = struct {
     fn checkMatch(self: *ScalarChecker, node: Ast.NodeId, wants_value: bool, expected: ?ScalarType) Error!BlockResult {
         const parts = self.children(node);
         const input = try self.checkExpr(parts[0], null);
-        if (input != .enumeration) return self.fail(parts[0], .expected_enum_type);
+        if (input != .enumeration and input != .integer) return self.fail(parts[0], .expected_enum_type);
         var coverage: Coverage = .{ .checker = self };
         var patterns: std.ArrayList(?Ast.NodeId) = .empty;
         defer patterns.deinit(self.allocator);

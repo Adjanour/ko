@@ -1781,7 +1781,7 @@ const Builder = struct {
         const parts = ast.children(node);
         const input_value = try self.expression(parts[0]);
         const input_type = self.instructions.items[input_value].ty;
-        if (input_type != .enumeration) return error.UnsupportedIrOperation;
+        if (input_type != .enumeration and input_type != .integer) return error.UnsupportedIrOperation;
         const input = try self.addTemporary(node, input_type);
         _ = try self.emitTyped(node, input_type, .{ .store_local = .{ .local = input, .value = input_value } });
 
@@ -1855,6 +1855,25 @@ const Builder = struct {
                 const equal = try self.emitTyped(pattern, .boolean, .{ .equal = .{ value, expected } });
                 try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
                     .condition = equal,
+                    .then_block = success,
+                    .else_block = failure,
+                } } });
+            },
+            .pattern_range => {
+                const lo_node, const hi_node = ast.pair(pattern);
+                const lo = try self.expression(lo_node);
+                const hi = try self.expression(hi_node);
+                const check_hi = try self.reserveBlock();
+                const below_lo = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, lo } });
+                try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
+                    .condition = below_lo,
+                    .then_block = failure,
+                    .else_block = check_hi,
+                } } });
+                try self.startBlock(check_hi);
+                const below_hi = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, hi } });
+                try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
+                    .condition = below_hi,
                     .then_block = success,
                     .else_block = failure,
                 } } });

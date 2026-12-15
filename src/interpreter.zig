@@ -711,6 +711,12 @@ const Frame = struct {
                 return true;
             },
             .pattern_literal, .pattern_negative_number => return (try self.eval(pattern)).eql(value),
+            .pattern_range => {
+                const lo_node, const hi_node = program.forest.pair(pattern);
+                const lo = (try self.eval(lo_node)).integer;
+                const hi = (try self.eval(hi_node)).integer;
+                return value.integer >= lo and value.integer < hi;
+            },
             else => unreachable,
         }
     }

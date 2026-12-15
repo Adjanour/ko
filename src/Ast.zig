@@ -440,6 +440,7 @@ pub const Node = struct {
         pattern_binding,
         pattern_literal,
         pattern_negative_number,
+        pattern_range,
         pattern_variant,
 
         // Operators

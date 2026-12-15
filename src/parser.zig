@@ -672,14 +672,43 @@ pub const Parser = struct {
         return switch (self.peek()) {
             .underscore => self.addNode(.pattern_wildcard, self.advance(), .{ .none = {} }),
             .identifier => self.addNode(.pattern_binding, self.advance(), .{ .none = {} }),
-            .number_literal, .string_literal, .char_literal, .keyword_true, .keyword_false => self.addNode(.pattern_literal, self.advance(), .{ .none = {} }),
+            .number_literal, .char_literal => blk: {
+                const literal = try self.addNode(.pattern_literal, self.advance(), .{ .none = {} });
+                if (self.peek() == .period_period) {
+                    const operator = self.advance();
+                    const hi = try self.parsePatternBound();
+                    break :blk try self.addNodeWithSpanStart(.pattern_range, operator, .{ .node_and_node = .{ literal, hi } }, self.nodeSpan(literal).start);
+                }
+                break :blk literal;
+            },
+            .string_literal, .keyword_true, .keyword_false => self.addNode(.pattern_literal, self.advance(), .{ .none = {} }),
             .minus => blk: {
                 const minus = self.advance();
                 const number = try self.expect(.number_literal);
                 const literal = try self.addNode(.pattern_literal, number, .{ .none = {} });
-                break :blk try self.addNode(.pattern_negative_number, minus, .{ .node = literal });
+                const negative = try self.addNode(.pattern_negative_number, minus, .{ .node = literal });
+                if (self.peek() == .period_period) {
+                    const operator = self.advance();
+                    const hi = try self.parsePatternBound();
+                    break :blk try self.addNodeWithSpanStart(.pattern_range, operator, .{ .node_and_node = .{ negative, hi } }, self.nodeSpan(negative).start);
+                }
+                break :blk negative;
             },
             .period => self.parseVariantPattern(),
+            else => self.fail(.expected_expression, null),
+        };
+    }
+
+    /// One bound of a range pattern: an optionally negated number/char literal.
+    fn parsePatternBound(self: *Parser) ParseError!NodeIndex {
+        if (self.peek() == .minus) {
+            const minus = self.advance();
+            const number = try self.expect(.number_literal);
+            const literal = try self.addNode(.pattern_literal, number, .{ .none = {} });
+            return self.addNode(.pattern_negative_number, minus, .{ .node = literal });
+        }
+        return switch (self.peek()) {
+            .number_literal, .char_literal => self.addNode(.pattern_literal, self.advance(), .{ .none = {} }),
             else => self.fail(.expected_expression, null),
         };
     }

@@ -589,6 +589,7 @@ fn printDiagnosticAt(source: []const u8, diagnostic: ko.interpreter.Diagnostic, 
             .expected_numeric => "expected numeric operands",
             .defer_control_transfer => "a deferred expression cannot return from its enclosing procedure",
             .local_reference_escape => "a reference to local storage cannot escape its procedure",
+            .invalid_range_pattern => "range pattern bounds must satisfy low < high",
         } },
         .resolution => |failure| switch (failure) {
             .unknown_name => |span| .{ span, "unknown name" },

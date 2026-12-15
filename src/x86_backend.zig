@@ -5229,6 +5229,62 @@ test "differential arithmetic agrees across interpreter and direct backend" {
     }
 }
 
+test "range patterns match natively and reject invalid bounds" {
+    const allocator = std.testing.allocator;
+    try expectX86(allocator,
+        \\grade :: (score: i64) -> u64 {
+        \\    return match score {
+        \\        90..101 => 4,
+        \\        80..90 => 3,
+        \\        70..80 => 2,
+        \\        60..70 => 1,
+        \\        _ => 0,
+        \\    };
+        \\}
+        \\kind :: (c: u8) -> u64 {
+        \\    return match c {
+        \\        '0'..'9' => 1,
+        \\        'a'..'z' => 2,
+        \\        'A'..'Z' => 3,
+        \\        _ => 4,
+        \\    };
+        \\}
+        \\sign :: (n: i64) -> i64 {
+        \\    return match n {
+        \\        -100..0 => -1,
+        \\        0 => 0,
+        \\        1..100 => 1,
+        \\        _ => 2,
+        \\    };
+        \\}
+        \\Reading :: enum { Value(n: i64), Missing }
+        \\reading_band :: (r: Reading) -> u64 {
+        \\    return match r {
+        \\        .Value(90..101) => 9,
+        \\        .Value(_) => 1,
+        \\        .Missing => 0,
+        \\    };
+        \\}
+        \\main :: () -> u64 {
+        \\    total: u64 = 0;
+        \\    total += grade(95) * 1000;
+        \\    total += grade(80) * 100;
+        \\    total += grade(59) * 10;
+        \\    total += kind('7') * 10000;
+        \\    total += kind('q') * 100000;
+        \\    total += u64(sign(-50) + 10);
+        \\    total += u64(sign(50) + 10);
+        \\    total += reading_band(.Value(95)) * 1000000;
+        \\    return total;
+        \\}
+    , null, "9214320\n");
+    // Empty/inverted ranges and non-exhaustive integer matches are errors.
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { return match 5 { 5..5 => 1, _ => 0 }; }"));
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { return match 5 { 9..2 => 1, _ => 0 }; }"));
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { x: i64 = 5; return match x { 0..10 => 1 }; }"));
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "E :: enum { A }\nmain :: () -> u64 { return match E.A { 0..10 => 1, _ => 0 }; }"));
+}
+
 test "discard capture runs natively" {
     try expectX86(std.testing.allocator,
         \\main :: () -> u64 {

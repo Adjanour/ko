@@ -127,3 +127,17 @@ Accepted without change: binding invisible in `else` (hoist-default
 idiom), no destructuring (use `match`), no capture chaining (use
 `or return` guards), `|` glyph overload (documented precedence +
 lookahead), copy semantics of the binding.
+
+## D10. No `switch` statement; range patterns instead
+
+Asked whether Kō should have a `switch`: decided no. `match` already
+covers statement dispatch (block arms), adds value-yielding, payload
+binding, guards, and checker-enforced exhaustiveness; a `switch` would
+duplicate the mechanism with weaker guarantees (silent missing cases,
+fallthrough hazards) and a statement-only form at odds with Kō's
+expression orientation. The one genuine gap — threshold/range dispatch —
+was closed by adding **range patterns** (`low..high`, exclusive end,
+integer/char bounds) to `match`, including integer scrutinees
+(previously enum-only). Range patterns don't contribute to exhaustiveness
+coverage (a `_` arm is still required over unbounded integer domains),
+keeping the coverage algorithm sound without interval arithmetic.
