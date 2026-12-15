@@ -110,3 +110,20 @@ difficult". Split classification (adopted):
 
 Quotation/structured AST construction remains postponed until further
 experiments show the awkwardness, not the difficulty, is the bottleneck.
+
+## D9. Capture-syntax mitigations (adopted + accepted tradeoffs)
+
+Review of capture (`if opt |v|`, `while next() |v|`) identified costs;
+mitigations adopted:
+
+- **Discard capture `|_|`** — presence test without inventing a name
+  (parser accepts `_`, resolver doesn't declare it; all engines).
+- **Characterization tests** pinning capture-vs-bitwise-or parsing
+  (parser lookahead `|ident| {`; Tree-sitter GLR + `prec.dynamic`).
+- **While-capture IR lowering** implemented (was interpreter-only;
+  native code failed with `UnsupportedIrOperation`).
+
+Accepted without change: binding invisible in `else` (hoist-default
+idiom), no destructuring (use `match`), no capture chaining (use
+`or return` guards), `|` glyph overload (documented precedence +
+lookahead), copy semantics of the binding.

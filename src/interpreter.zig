@@ -1367,6 +1367,11 @@ test "execute checked calls, scoped branches, and fallible scalar values" {
         \\    if n |present| { return present + 1; }
         \\    return 0;
         \\}
+        \\discard_capture :: (n: ?u64) -> u64 {
+        \\    c: u64 = 0;
+        \\    if n |_| { c = 41; }
+        \\    return c;
+        \\}
         \\propagate :: (n: !?u64) -> !?u64 { next := try n; return next; }
         \\recover_value :: (n: !u64) -> u64 { return n or { fallback: u64 = 17; fallback }; }
         \\recover_return :: (n: !u64) -> u64 { return (n or return 17) + 1; }
@@ -1383,6 +1388,8 @@ test "execute checked calls, scoped branches, and fallible scalar values" {
     try expectEqual(Value{ .integer = 42 }, try program.run("main", &.{}, null));
     try expectEqual(Value{ .integer = 4 }, try program.run("capture_value", &.{.{ .integer = 3 }}, null));
     try expectEqual(Value{ .integer = 0 }, try program.run("capture_value", &.{.absent}, null));
+    try expectEqual(Value{ .integer = 41 }, try program.run("discard_capture", &.{.{ .integer = 3 }}, null));
+    try expectEqual(Value{ .integer = 0 }, try program.run("discard_capture", &.{.absent}, null));
     try expectEqual(Value.failure, try program.run("propagate", &.{.failure}, null));
     try expectEqual(Value.absent, try program.run("propagate", &.{.absent}, null));
     try expectEqual(Value{ .integer = 17 }, try program.run("recover_value", &.{.failure}, null));

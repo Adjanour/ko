@@ -586,7 +586,8 @@ pub const Parser = struct {
 
     fn parseCapture(self: *Parser) ParseError!NodeIndex {
         const open_pipe = try self.expect(.pipe);
-        const name = try self.expect(.identifier);
+        // `|_|` is a discard capture: presence test without a binding.
+        const name = if (self.peek() == .underscore) self.advance() else try self.expect(.identifier);
         _ = try self.expect(.pipe);
         return self.addNode(.capture, open_pipe, .{ .token = name });
     }
@@ -798,7 +799,7 @@ pub const Parser = struct {
             // followed by `identifier | {`. A bit-or chain like `a | b | c`
             // has an identifier after the second pipe, not a brace.
             if (self.peek() == .pipe and
-                self.peekAt(self.token_cursor + 1) == .identifier and
+                (self.peekAt(self.token_cursor + 1) == .identifier or self.peekAt(self.token_cursor + 1) == .underscore) and
                 self.peekAt(self.token_cursor + 2) == .pipe and
                 self.peekAt(self.token_cursor + 3) == .l_brace) break;
             const operator = self.advance();
@@ -1233,6 +1234,59 @@ test "parser handles unary, postfix, pipeline, range, and recovery expressions" 
     var test_parser = try TestParser.init(std.testing.allocator, source);
     defer test_parser.deinit();
     _ = try test_parser.parser.parseProgram();
+}
+
+fn findFirstTag(parser: *Parser, tag: Node.Tag) ?NodeIndex {
+    for (parser.nodes.items(.tag), 0..) |candidate, index| {
+        if (candidate == tag) return @intCast(index);
+    }
+    return null;
+}
+
+fn nodeChildren(parser: *Parser, node: NodeIndex) []const NodeIndex {
+    const range = parser.nodes.items(.data)[node].node_range;
+    return parser.extra_data.items[range.start..range.end];
+}
+
+test "parser disambiguates capture pipes from bitwise-or" {
+    // Plain capture: second child of if_expr is the capture node.
+    {
+        var test_parser = try TestParser.init(std.testing.allocator, "f :: () -> u64 { if ready |v| { return v; } return 0; }");
+        defer test_parser.deinit();
+        _ = try test_parser.parser.parseProgram();
+        const if_node = findFirstTag(&test_parser.parser, .if_expr).?;
+        const children = nodeChildren(&test_parser.parser, if_node);
+        try std.testing.expectEqual(Node.Tag.capture, test_parser.parser.nodeTag(children[1]));
+    }
+    // Bit-or chain in the condition: no capture child, condition is bit_or.
+    {
+        var test_parser = try TestParser.init(std.testing.allocator, "f :: () -> bool { if a | b | c { return true; } return false; }");
+        defer test_parser.deinit();
+        _ = try test_parser.parser.parseProgram();
+        const if_node = findFirstTag(&test_parser.parser, .if_expr).?;
+        const children = nodeChildren(&test_parser.parser, if_node);
+        try std.testing.expectEqual(Node.Tag.bit_or, test_parser.parser.nodeTag(children[0]));
+        try std.testing.expectEqual(Node.Tag.block, test_parser.parser.nodeTag(children[1]));
+    }
+    // Bit-or condition followed by a capture.
+    {
+        var test_parser = try TestParser.init(std.testing.allocator, "f :: () -> u64 { if a | b |v| { return v; } return 0; }");
+        defer test_parser.deinit();
+        _ = try test_parser.parser.parseProgram();
+        const if_node = findFirstTag(&test_parser.parser, .if_expr).?;
+        const children = nodeChildren(&test_parser.parser, if_node);
+        try std.testing.expectEqual(Node.Tag.bit_or, test_parser.parser.nodeTag(children[0]));
+        try std.testing.expectEqual(Node.Tag.capture, test_parser.parser.nodeTag(children[1]));
+    }
+    // Discard capture parses as a capture node.
+    {
+        var test_parser = try TestParser.init(std.testing.allocator, "f :: () -> u64 { if ready |_| { return 1; } return 0; }");
+        defer test_parser.deinit();
+        _ = try test_parser.parser.parseProgram();
+        const if_node = findFirstTag(&test_parser.parser, .if_expr).?;
+        const children = nodeChildren(&test_parser.parser, if_node);
+        try std.testing.expectEqual(Node.Tag.capture, test_parser.parser.nodeTag(children[1]));
+    }
 }
 
 test "parser diagnoses invalid assignment targets and missing terminators" {

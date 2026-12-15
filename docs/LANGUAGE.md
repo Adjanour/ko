@@ -613,6 +613,23 @@ condition must produce `?T`; the binding has type `T` and exists only in the
 successful block. Error values are handled by `try` or `or`, not by conditional
 capture.
 
+A discard capture, `|_|`, tests presence without binding a value:
+
+```ko
+if maybe_ready |_| {
+    prepare();
+}
+```
+
+Idioms that cover the common shapes captures don't:
+
+- **Value after the branch:** hoist a default and assign inside —
+  `result := fallback; if opt |v| { result = v; }`
+- **Guard/exit chains** (instead of nesting captures): in a procedure
+  that can return, `v := opt or return default;` unwraps in one line.
+- **Destructuring:** use `match` when you need payload fields bound
+  separately; capture binds the whole `T`.
+
 An `if` used as a value requires an `else` branch. A branch that reaches the
 end must yield a compatible value. A branch that returns from the procedure
 can omit a tail value.

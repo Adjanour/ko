@@ -292,7 +292,11 @@ const Resolver = struct {
             scope.names.deinit(self.allocator);
         }
         if (capture) |node| {
-            if (try self.declare(node)) |diagnostic| return diagnostic;
+            // Discard captures (`|_|`) test presence without binding.
+            const name_token = self.forest.tokenData(node);
+            if (!std.mem.eql(u8, self.forest.tokenText(name_token), "_")) {
+                if (try self.declare(node)) |diagnostic| return diagnostic;
+            }
         }
         return self.resolveStatements(block);
     }

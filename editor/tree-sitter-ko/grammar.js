@@ -43,7 +43,7 @@ module.exports = grammar({
     // them); $.block appears only as a body. Kept in sync with parser.zig.
     statement: $ => choice($.local, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
 
-    while_statement: $ => seq('while', $.expression, optional(prec.dynamic(1, seq('|', $.identifier, '|'))), $.block),
+    while_statement: $ => seq('while', $.expression, optional(prec.dynamic(1, seq('|', choice($.identifier, '_'), '|'))), $.block),
     for_statement: $ => seq('for', $.identifier, repeat(seq(',', $.identifier)), 'in', $.expression, $.block),
 
     pattern: $ => choice($.identifier, $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
@@ -66,7 +66,7 @@ module.exports = grammar({
     array_literal: $ => seq('[', list($.expression), ']'),
     struct_literal: $ => seq($.module_path, '{', list($.field_initializer), '}'),
     field_initializer: $ => seq($.identifier, ':', $.expression),
-    if_expression: $ => seq('if', $.expression, optional(prec.dynamic(1, seq('|', $.identifier, '|'))), $.block, optional(seq('else', choice($.block, $.if_expression)))),
+    if_expression: $ => seq('if', $.expression, optional(prec.dynamic(1, seq('|', choice($.identifier, '_'), '|'))), $.block, optional(seq('else', choice($.block, $.if_expression)))),
     arm: $ => seq($.pattern, optional(seq('if', $.expression)), '=>', choice($.block, $.expression)),
     match_expression: $ => seq('match', $.expression, '{', list($.arm), '}'),
     literal: $ => choice($.number, $.string, $.character, 'true', 'false', 'none'),

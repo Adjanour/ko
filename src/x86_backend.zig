@@ -5229,6 +5229,18 @@ test "differential arithmetic agrees across interpreter and direct backend" {
     }
 }
 
+test "discard capture runs natively" {
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    n: ?u64 = 42;
+        \\    c: u64 = 0;
+        \\    if n |_| { c = 7; }
+        \\    while n |_| { c += 1; if c == 10 { n = none; } }
+        \\    return c;
+        \\}
+    , null, "10\n");
+}
+
 test "match statements whose arms all return lower at block end" {
     // Regression: a discarded match in tail position at a value-returning
     // block end demanded a fallthrough block; the join is unreachable when

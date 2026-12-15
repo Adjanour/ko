@@ -1022,19 +1022,35 @@ const Builder = struct {
             },
             .while_stmt => {
                 const parts = ast.children(statement);
-                if (parts.len != 2 or ast.tag(parts[1]) != .block) return error.UnsupportedIrOperation;
+                const capture = parts.len == 3 and ast.tag(parts[1]) == .capture;
+                const body_index: usize = if (capture) 2 else 1;
+                if (parts.len != body_index + 1 or ast.tag(parts[body_index]) != .block) return error.UnsupportedIrOperation;
                 const header = try self.reserveBlock();
                 const body = try self.reserveBlock();
+                const capture_block = if (capture) try self.reserveBlock() else body;
                 const exit_block = try self.reserveBlock();
                 try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .jump = header } });
                 try self.startBlock(header);
-                const condition = try self.expression(parts[0]);
+                const tested = try self.expression(parts[0]);
+                const condition = if (capture)
+                    try self.emitTyped(statement, .boolean, .{ .is_present = tested })
+                else
+                    tested;
                 try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .branch = .{
                     .condition = condition,
-                    .then_block = body,
+                    .then_block = capture_block,
                     .else_block = exit_block,
                 } } });
-                try self.lowerScoped(body, parts[1], header, .{
+                if (capture) {
+                    try self.startBlock(capture_block);
+                    const local = try self.addLocal(parts[1]);
+                    const value = try self.emitTyped(parts[1], self.local_slots.items[local].ty, .{ .unwrap_optional = tested });
+                    _ = try self.emitTyped(parts[1], self.local_slots.items[local].ty, .{
+                        .store_local = .{ .local = local, .value = value },
+                    });
+                    try self.finishActive(.{ .span = ast.span(parts[1]), .operation = .{ .jump = body } });
+                }
+                try self.lowerScoped(body, parts[body_index], header, .{
                     .continue_block = header,
                     .exit = exit_block,
                     .defer_depth = self.defer_frames.items.len,
