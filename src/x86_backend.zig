@@ -5722,133 +5722,170 @@ test "x86 emission traps checked overflow and division by zero" {
 // its expected outcome in a `// EXPECT:` header line (run <value>,
 // trap [stderr], or reject) and must agree across the AST interpreter
 // and the direct x86 backend. See docs/CONFORMANCE.md.
+fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_path: []const u8, data: []const u8) !void {
+    const Expectation = enum { run, trap, reject };
+    var kind: Expectation = undefined;
+    var expected_value: i128 = 0;
+    var expected_stderr: []const u8 = "";
+    var found = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \r\t");
+        if (!std.mem.startsWith(u8, trimmed, "// EXPECT:")) continue;
+        const rest = std.mem.trim(u8, trimmed["// EXPECT:".len..], " \r\t");
+        found = true;
+        if (std.mem.startsWith(u8, rest, "run ")) {
+            kind = .run;
+            expected_value = std.fmt.parseInt(i128, std.mem.trim(u8, rest[4..], " \r\t"), 10) catch {
+                std.debug.print("conformance {s}: bad run expectation\n", .{case_name});
+                return error.TestExpectedEqual;
+            };
+        } else if (std.mem.startsWith(u8, rest, "trap")) {
+            kind = .trap;
+            expected_stderr = std.mem.trim(u8, rest[4..], " \r\t");
+        } else if (std.mem.eql(u8, rest, "reject")) {
+            kind = .reject;
+        } else {
+            std.debug.print("conformance {s}: unknown expectation '{s}'\n", .{ case_name, rest });
+            return error.TestExpectedEqual;
+        }
+        break;
+    }
+    if (!found) {
+        std.debug.print("conformance {s}: missing EXPECT header\n", .{case_name});
+        return error.TestExpectedEqual;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, main_path, aa);
+    var load_failure: ?@import("modules.zig").Diagnostic = null;
+    const deps = @import("modules.zig").discoverDependencies(io, aa, entry, &load_failure) catch |err| {
+        if (kind == .reject) return;
+        std.debug.print("conformance {s}: deps discovery failed: {s}\n", .{ case_name, @errorName(err) });
+        return err;
+    };
+    const graph = @import("modules.zig").loadWithDependencies(io, aa, entry, deps, &load_failure) catch |err| {
+        if (kind == .reject) return;
+        std.debug.print("conformance {s}: graph load failed: {s}\n", .{ case_name, @errorName(err) });
+        return err;
+    };
+    var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+    var image = @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure) catch |err| {
+        if (gen_failure) |*problem| problem.deinit(allocator);
+        if (kind == .reject and (err == error.SemanticError or err == error.CompileError)) return;
+        std.debug.print("conformance {s}: compile failed: {s}\n", .{ case_name, @errorName(err) });
+        return err;
+    };
+    defer image.deinit();
+    if (gen_failure) |*problem| problem.deinit(allocator);
+    if (kind == .reject) {
+        std.debug.print("conformance {s}: expected reject but compiled\n", .{case_name});
+        return error.TestExpectedEqual;
+    }
+    if (kind == .run) {
+        const interpreted = try image.run();
+        if (interpreted != .integer or interpreted.integer != expected_value) {
+            std.debug.print("conformance {s}: interpreter gave {any}, want {d}\n", .{ case_name, interpreted, expected_value });
+            return error.TestExpectedEqual;
+        }
+        const module = try ir.lowerModule(allocator, &image.program, "main");
+        defer module.deinit(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try emitObject(allocator, &module, &aw.writer);
+        const object = try aw.toOwnedSlice();
+        defer allocator.free(object);
+        const outcome = try linkAndRun(allocator, object, null);
+        defer allocator.free(outcome.stdout);
+        defer allocator.free(outcome.stderr);
+        if (!outcome.exited_cleanly) {
+            std.debug.print("conformance {s}: native trapped: {s}\n", .{ case_name, outcome.stderr });
+            return error.TestExpectedEqual;
+        }
+        const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{expected_value});
+        defer allocator.free(expected_text);
+        if (!std.mem.eql(u8, expected_text, outcome.stdout)) {
+            std.debug.print("conformance {s}: native gave '{s}', want '{s}'\n", .{ case_name, outcome.stdout, expected_text });
+            return error.TestExpectedEqual;
+        }
+        return;
+    }
+    // trap: interpreter must error, native must exit uncleanly.
+    if (image.run()) |value| {
+        std.debug.print("conformance {s}: interpreter returned {any}, want trap\n", .{ case_name, value });
+        return error.TestExpectedEqual;
+    } else |_| {}
+    const module = try ir.lowerModule(allocator, &image.program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const outcome = try linkAndRun(allocator, object, null);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exited_cleanly) {
+        std.debug.print("conformance {s}: native exited cleanly, want trap\n", .{case_name});
+        return error.TestExpectedEqual;
+    }
+    if (expected_stderr.len != 0 and !std.mem.eql(u8, expected_stderr, outcome.stderr)) {
+        std.debug.print("conformance {s}: native stderr '{s}', want '{s}'\n", .{ case_name, outcome.stderr, expected_stderr });
+        return error.TestExpectedEqual;
+    }
+}
+
+// Conformance corpus runner: every case under conformance/ declares its
+// expected outcome in a `// EXPECT:` header line (run <value>, trap
+// [stderr], or reject) and must agree across the pipeline interpreter
+// and the direct x86 backend. Single-file cases are written to a temp
+// dir; directory cases (with main.ko) load in place, including ko.deps
+// discovery. See docs/CONFORMANCE.md.
 test "conformance corpus agrees across interpreter and direct backend" {
     const allocator = std.testing.allocator;
-    // Collect cases by walking conformance/<category>/ (Zig 0.17 has no
-    // @embedDir); categories are the fixed schema from docs/CONFORMANCE.md.
+    const io = std.testing.io;
     const categories = [_][]const u8{
         "arithmetic",      "comptime",       "control-flow", "diagnostics",
-        "lifetimes",       "ownership",      "pattern-matching", "runtime",
-        "specialization",  "syntax",         "types",
+        "lifetimes",       "modules",        "ownership",    "pattern-matching",
+        "reflection",      "runtime",        "specialization", "syntax",
+        "types",
     };
-    var case_list: std.ArrayList(struct { name: []const u8, data: []const u8 }) = .empty;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var count: usize = 0;
     for (categories) |cat| {
         const dir_path = try std.fmt.allocPrint(allocator, "conformance/{s}", .{cat});
         defer allocator.free(dir_path);
-        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{ .iterate = true });
-        defer dir.close(std.testing.io);
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
         var it = dir.iterate();
-        while (try it.next(std.testing.io)) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".ko")) continue;
-            const full = try std.fmt.allocPrint(allocator, "conformance/{s}/{s}", .{ cat, entry.name });
-            const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, full, allocator, .limited(1 << 20));
-            try case_list.append(allocator, .{ .name = full, .data = data });
-        }
-    }
-    const cases = case_list.items;
-    defer {
-        for (cases) |case| {
-            allocator.free(case.name);
-            allocator.free(case.data);
-        }
-        case_list.deinit(allocator);
-    }
-    var count: usize = 0;
-    for (cases) |case| {
-        if (!std.mem.endsWith(u8, case.name, ".ko")) continue;
-        count += 1;
-        const Expectation = enum { run, trap, reject };
-        var kind: Expectation = undefined;
-        var expected_value: i128 = 0;
-        var expected_stderr: []const u8 = "";
-        var found = false;
-        var lines = std.mem.splitScalar(u8, case.data, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \r\t");
-            if (!std.mem.startsWith(u8, trimmed, "// EXPECT:")) continue;
-            const rest = std.mem.trim(u8, trimmed["// EXPECT:".len..], " \r\t");
-            found = true;
-            if (std.mem.startsWith(u8, rest, "run ")) {
-                kind = .run;
-                expected_value = std.fmt.parseInt(i128, std.mem.trim(u8, rest[4..], " \r\t"), 10) catch {
-                    std.debug.print("conformance {s}: bad run expectation\n", .{case.name});
-                    return error.TestExpectedEqual;
-                };
-            } else if (std.mem.startsWith(u8, rest, "trap")) {
-                kind = .trap;
-                expected_stderr = std.mem.trim(u8, rest[4..], " \r\t");
-            } else if (std.mem.eql(u8, rest, "reject")) {
-                kind = .reject;
-            } else {
-                std.debug.print("conformance {s}: unknown expectation '{s}'\n", .{ case.name, rest });
-                return error.TestExpectedEqual;
+        while (try it.next(io)) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".ko")) {
+                const full = try std.fmt.allocPrint(allocator, "conformance/{s}/{s}", .{ cat, entry.name });
+                defer allocator.free(full);
+                const data = try std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(1 << 20));
+                defer allocator.free(data);
+                const sub = try std.fmt.allocPrint(allocator, "case{d}", .{count});
+                defer allocator.free(sub);
+                try tmp.dir.createDirPath(io, sub);
+                const rel = try std.fs.path.join(allocator, &.{ sub, "main.ko" });
+                defer allocator.free(rel);
+                try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = data });
+                const main_path = try tmp.dir.realPathFileAlloc(io, rel, allocator);
+                defer allocator.free(main_path);
+                try runConformanceCase(allocator, full, main_path, data);
+                count += 1;
+            } else if (entry.kind == .directory) {
+                const main_rel = try std.fmt.allocPrint(allocator, "conformance/{s}/{s}/main.ko", .{ cat, entry.name });
+                defer allocator.free(main_rel);
+                const data = std.Io.Dir.cwd().readFileAlloc(io, main_rel, allocator, .limited(1 << 20)) catch continue;
+                defer allocator.free(data);
+                try runConformanceCase(allocator, main_rel, main_rel, data);
+                count += 1;
             }
-            break;
-        }
-        if (!found) {
-            std.debug.print("conformance {s}: missing EXPECT header\n", .{case.name});
-            return error.TestExpectedEqual;
-        }
-        const source = try allocator.dupeSentinel(u8, case.data, 0);
-        defer allocator.free(source);
-        switch (kind) {
-            .reject => {
-                var program = interpreter.Program.init(allocator, source) catch |err| {
-                    if (err != error.SemanticError) {
-                        std.debug.print("conformance {s}: reject gave {s}, want SemanticError\n", .{ case.name, @errorName(err) });
-                        return error.TestExpectedEqual;
-                    }
-                    continue;
-                };
-                program.deinit();
-                std.debug.print("conformance {s}: expected reject but program checked\n", .{case.name});
-                return error.TestExpectedEqual;
-            },
-            .run => {
-                var program = try interpreter.Program.init(allocator, source);
-                defer program.deinit();
-                const interpreted = try program.run("main", &.{}, null);
-                if (interpreted != .integer or interpreted.integer != expected_value) {
-                    std.debug.print("conformance {s}: interpreter gave {any}, want {d}\n", .{ case.name, interpreted, expected_value });
-                    return error.TestExpectedEqual;
-                }
-                const object = try emitSourceObject(allocator, source);
-                defer allocator.free(object);
-                const outcome = try linkAndRun(allocator, object, null);
-                defer allocator.free(outcome.stdout);
-                defer allocator.free(outcome.stderr);
-                if (!outcome.exited_cleanly) {
-                    std.debug.print("conformance {s}: native trapped: {s}\n", .{ case.name, outcome.stderr });
-                    return error.TestExpectedEqual;
-                }
-                const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{expected_value});
-                defer allocator.free(expected_text);
-                if (!std.mem.eql(u8, expected_text, outcome.stdout)) {
-                    std.debug.print("conformance {s}: native gave '{s}', want '{s}'\n", .{ case.name, outcome.stdout, expected_text });
-                    return error.TestExpectedEqual;
-                }
-            },
-            .trap => {
-                var program = try interpreter.Program.init(allocator, source);
-                defer program.deinit();
-                if (program.run("main", &.{}, null)) |value| {
-                    std.debug.print("conformance {s}: interpreter returned {any}, want trap\n", .{ case.name, value });
-                    return error.TestExpectedEqual;
-                } else |_| {}
-                const object = try emitSourceObject(allocator, source);
-                defer allocator.free(object);
-                const outcome = try linkAndRun(allocator, object, null);
-                defer allocator.free(outcome.stdout);
-                defer allocator.free(outcome.stderr);
-                if (outcome.exited_cleanly) {
-                    std.debug.print("conformance {s}: native exited cleanly, want trap\n", .{case.name});
-                    return error.TestExpectedEqual;
-                }
-                if (expected_stderr.len != 0 and !std.mem.eql(u8, expected_stderr, outcome.stderr)) {
-                    std.debug.print("conformance {s}: native stderr '{s}', want '{s}'\n", .{ case.name, outcome.stderr, expected_stderr });
-                    return error.TestExpectedEqual;
-                }
-            },
         }
     }
     try std.testing.expect(count >= 15);

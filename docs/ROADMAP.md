@@ -8,10 +8,11 @@ says where the project is going; `HANDOFF.md` says where it currently is.
   cross-engine arithmetic conformance, float formatting boundaries,
   JSON non-finite handling, signed hash keys, diagnostic ownership),
   tagged `experimental-checkpoint-1`.
-- **M1 — Independent conformance corpus.** In progress: seeded
-  `conformance/` with 24 cases across 11 categories run on interpreter +
-  direct x86; pipeline/multi-file harness extension and `reflection` /
-  `modules` coverage are the next increments.
+- **M1 — Independent conformance corpus.** In progress: 32 cases across
+  13 categories (incl. multi-file `modules` with `ko.deps`, `reflection`
+  runtime-lookup/handler/`compile_error` cases) run through the full
+  pipeline on interpreter + direct x86. Next increments: LLVM/IR legs in
+  the runner and wider case coverage per category.
 - **M2 — Rewrite foundations.** Source management, AST, declaration
   identities, types, dependencies — per `ARCHITECTURE.md` invariants.
 - **M3 — Core language execution.** Procedures, aggregates, control

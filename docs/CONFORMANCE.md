@@ -34,18 +34,18 @@ new categories must be added to the runner's category list in
 ## Runner (experimental branch)
 
 `src/x86_backend.zig` test "conformance corpus agrees across interpreter
-and direct backend" walks `conformance/<category>/*.ko` and checks each
-case on **two engines**: the AST interpreter (`Program.run`) and the
-direct x86-64 backend (emit → `zig cc` link → execute). IR-interpreter
-and LLVM agreement for the same semantics is covered by the differential
-corpus in `src/llvm_backend.zig` and the arithmetic differential tests;
-reflection/pipeline cases (`comptime`, `reflection`, multi-file
-`modules`) need the generation pipeline (`compileGraph`) and are **not
-yet** in this runner — cases there currently use only single-file
-programs whose outcomes don't need the pipeline (e.g. a comptime-folded
-constant, a `compile_error`-free rejection). Extending the runner to the
-pipeline and to multi-file module cases is future work, tracked here so
-the gap is explicit rather than silent.
+and direct backend" discovers cases by walking `conformance/<category>/`:
+single `.ko` files, and directories containing `main.ko` for multi-file
+(module/`ko.deps`) cases. Every case runs through the full generation
+pipeline (`reflection.compileGraph`, with `ko.deps` discovery) on the
+interpreter, plus the direct x86-64 backend (image → IR → object →
+`zig cc` link → execute). IR-interpreter and LLVM agreement for the same
+semantics is covered by the differential corpus in
+`src/llvm_backend.zig` and the arithmetic differential tests.
+
+Case conventions for the runner: `main` returns `u64` (the oracle is the
+return value, printed by the native shim), cases do not print, and
+`reject` accepts `SemanticError` or `CompileError` from the pipeline.
 
 ## Adding cases
 

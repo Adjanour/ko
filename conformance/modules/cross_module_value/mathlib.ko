@@ -1,0 +1,3 @@
+answer :: () -> u64 {
+    return 42;
+}

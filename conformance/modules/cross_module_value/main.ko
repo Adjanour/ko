@@ -1,0 +1,6 @@
+// EXPECT: run 42
+import mathlib;
+
+main :: () -> u64 {
+    return mathlib.answer();
+}

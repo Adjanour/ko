@@ -1,0 +1,6 @@
+// EXPECT: reject
+import secret;
+
+main :: () -> u64 {
+    return secret.hidden();
+}

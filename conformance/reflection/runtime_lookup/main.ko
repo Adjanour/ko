@@ -1,0 +1,11 @@
+// EXPECT: run 24
+build :: () {}
+
+Player :: struct { level: u8, score: u64 }
+
+main :: () -> u64 {
+    if find_type("Player") |id| {
+        return type_size(id) + field_offset(id, 1);
+    }
+    return 0;
+}

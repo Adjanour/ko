@@ -1,0 +1,8 @@
+// EXPECT: run 42
+comptime {
+    emit_source("answer :: 42;");
+}
+
+main :: () -> u64 {
+    return answer;
+}
