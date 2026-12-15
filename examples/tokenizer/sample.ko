@@ -1,0 +1,5 @@
+main :: (x: u64) -> u64 {
+    // answer
+    y := x + 41;
+    return y;
+.listing "hi\n" 'a' 1..=4

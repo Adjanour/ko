@@ -207,6 +207,53 @@ Friction found:
 
 Next M6 increments: tokenizer (Project 2) on top of these containers.
 
+## M6 Project 2: tokenizer (`examples/tokenizer`)
+
+A scanner returning a real `[]Token` stream (kind/start/len/line per
+token), built on a growable arena-backed token list — the same
+copy-out/write-back `*T` pattern as the Vec in the data-structures
+experiment. `main(path)` tokenizes a file argument, prints
+"<Kind> <text>" per token and returns the token count. Character
+classes are inclusive range patterns (`'0'..='9'`); longest-match
+operators include `..=`. Verified identical output (26 tokens on
+`sample.ko`) on interpreter, LLVM, and direct x86; guest tests assert
+on the returned stream itself (kinds, texts, spans, lines, comment
+skipping, escapes, `1..2` vs `3.25`, a real file round-trip).
+
+Friction found:
+
+- Enum equality (`kind == .Ident`) is rejected by the LLVM backend
+  (non-scalar operand) — match-based kind checks are the workaround.
+  Equality on enums is expressible in the language and should work in
+  both native backends; recorded as a backend gap.
+- The first version returned a packed magic checksum from `main`
+  instead of exercising the stream; replaced with file-arg main +
+  stream-returning `scan` + stream assertions (superior test shape,
+  same cross-engine lock via the printed stream).
+
+## Backlog batch (bare blocks, inclusive ranges, fallible_type, runner)
+
+- **Bare blocks** implemented end to end (statement + block
+  expressions), superseding D4: scoped declarations, per-block defer
+  frames, `break`/`return` propagation through nested blocks verified
+  on all engines; scope escape (`y` used after its block) rejected.
+- **Inclusive ranges `..=`** added for patterns (with interval
+  coverage), slices, and range loops, reusing `.range`/
+  `.pattern_range` nodes distinguished by the operator token. The
+  hi == type-max loop edge is degenerate (limit wraps); documented.
+- **`fallible_type(T)`** constructor added symmetrically to
+  `optional_type(T)`. Exercise exposed a real bug: wrapper aliases
+  (`Result :: FallibleOf(u64)`) never interned their layout, so both
+  native backends failed with UnsupportedIrOperation while the
+  interpreter worked. Fixed by interning wrapper layouts when the
+  checker resolves wrapper-valued aliases/annotations, and in
+  `resolveNamedType` for the layouts pass.
+- **Conformance runner** widened: `args=` argv for `main` string
+  parameters on all four engines, `stdout="..."` output expectations
+  (interpreter legs capture via the runtime file host; native
+  expectation appends the printed return value), `output -` for
+  unchecked/unit returns, fallible-`main` cases. 42 cases total.
+
 ## Metrics (this machine, direct-backend builds incl. `zig cc` link)
 
 | Experiment | Compile+link wall time | Peak child RSS* | Native binary | Generated source |

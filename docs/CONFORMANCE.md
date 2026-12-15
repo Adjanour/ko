@@ -20,8 +20,14 @@ Expectation kinds:
 | Declaration | Meaning |
 | --- | --- |
 | `// EXPECT: run <int>` | `main` returning `<int>` (i128 decimal; cases return `u64` by convention) |
+| `// EXPECT: output <int\|-> stdout="<escaped>"` | Exact program stdout (escapes `\n` `\t` `\r` `\\` `\"`); `-` skips the return-value check |
 | `// EXPECT: trap [stderr]` | Runtime trap; optional exact stderr text after `trap` |
 | `// EXPECT: reject` | Compile-time rejection (`SemanticError`) |
+
+Optional suffixes on `run`/`output`/`trap`: `args=a,b,c` passes
+comma-separated string arguments to `main`'s parameters (arguments may
+not contain spaces or commas). Fallible `main` (`-> !u64`) is supported:
+the payload is the compared value on every engine.
 
 Categories mirror language areas: `syntax`, `types`, `arithmetic`,
 `ownership`, `lifetimes`, `control-flow`, `pattern-matching`, `modules`,
@@ -44,9 +50,13 @@ and the LLVM backend (image → IR → LLVM text → `zig cc` link → execute).
 The LLVM leg skips cases that call runtime reflection procedures —
 those host procedures are undefined symbols on LLVM by design.
 
-Case conventions for the runner: `main` returns `u64` (the oracle is the
-return value, printed by the native shim), cases do not print, and
-`reject` accepts `SemanticError` or `CompileError` from the pipeline.
+Case conventions for the runner: the oracle is the return value
+(printed by the native shim, so native stdout expectations append
+`"<value>\n"` to the program's own output) and/or captured stdout.
+Interpreter legs capture stdout through the runtime file host; `args=`
+values are passed as string parameters to the interpreters and as argv
+to the native executables. `reject` accepts `SemanticError` or
+`CompileError` from the pipeline.
 
 ## Adding cases
 

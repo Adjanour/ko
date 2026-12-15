@@ -1,0 +1,7 @@
+// EXPECT: output 5 args=world stdout="world\n"
+import std.io;
+
+main :: (word: string) -> u64 {
+    io.print_line(word);
+    return word.len;
+}

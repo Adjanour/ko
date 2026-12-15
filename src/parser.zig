@@ -475,6 +475,7 @@ pub const Parser = struct {
 
     fn parseStatement(self: *Parser) ParseError!NodeIndex {
         return switch (self.peek()) {
+            .l_brace => self.parseBlockStatement(),
             .keyword_while => self.parseWhile(),
             .keyword_for => self.parseFor(),
             .keyword_defer => self.parseDefer(),
@@ -516,6 +517,15 @@ pub const Parser = struct {
         const wrapped = try self.addNodeWithSpanStart(.comptime_expr, token, .{ .node = value }, self.tokens.items(.start)[token]);
         _ = try self.expect(.term);
         return self.addNode(.typed_decl, name, .{ .node_and_node = .{ ty, wrapped } });
+    }
+
+    /// A bare block statement introduces a nested scope; an optional
+    /// terminator is accepted after it (DESIGN_DECISIONS D4 superseded:
+    /// generated-code scoping no longer needs the `if true {}` workaround).
+    fn parseBlockStatement(self: *Parser) ParseError!NodeIndex {
+        const block = try self.parseBlock(false);
+        if (self.peek() == .term) _ = self.advance();
+        return block;
     }
 
     fn parseComptimeStatement(self: *Parser) ParseError!NodeIndex {
@@ -681,7 +691,7 @@ pub const Parser = struct {
             .identifier => self.addNode(.pattern_binding, self.advance(), .{ .none = {} }),
             .number_literal, .char_literal => blk: {
                 const literal = try self.addNode(.pattern_literal, self.advance(), .{ .none = {} });
-                if (self.peek() == .period_period) {
+                if (self.peek() == .period_period or self.peek() == .period_period_equal) {
                     const operator = self.advance();
                     const hi = try self.parsePatternBound();
                     break :blk try self.addNodeWithSpanStart(.pattern_range, operator, .{ .node_and_node = .{ literal, hi } }, self.nodeSpan(literal).start);
@@ -694,7 +704,7 @@ pub const Parser = struct {
                 const number = try self.expect(.number_literal);
                 const literal = try self.addNode(.pattern_literal, number, .{ .none = {} });
                 const negative = try self.addNode(.pattern_negative_number, minus, .{ .node = literal });
-                if (self.peek() == .period_period) {
+                if (self.peek() == .period_period or self.peek() == .period_period_equal) {
                     const operator = self.advance();
                     const hi = try self.parsePatternBound();
                     break :blk try self.addNodeWithSpanStart(.pattern_range, operator, .{ .node_and_node = .{ negative, hi } }, self.nodeSpan(negative).start);
@@ -792,11 +802,11 @@ pub const Parser = struct {
 
     fn parseRangeExpression(self: *Parser, allow_struct_literal: bool) ParseError!NodeIndex {
         const left = try self.parseBinaryExpression(allow_struct_literal, 0);
-        if (self.peek() != .period_period) return left;
+        if (self.peek() != .period_period and self.peek() != .period_period_equal) return left;
         const operator = self.advance();
         const right = try self.parseBinaryExpression(allow_struct_literal, 0);
         const node = try self.addNodeWithSpanStart(.range, operator, .{ .node_and_node = .{ left, right } }, self.nodeSpan(left).start);
-        if (self.peek() == .period_period) return self.fail(.expected_token, null);
+        if (self.peek() == .period_period or self.peek() == .period_period_equal) return self.fail(.expected_token, null);
         return node;
     }
 
@@ -937,6 +947,7 @@ pub const Parser = struct {
                 return self.addNodeWithChildren(.array_literal, open, elements.items);
             },
             .l_paren => self.parseGroupedExpression(),
+            .l_brace => self.parseBlock(true),
             .keyword_if => self.parseIfExpression(),
             .keyword_match => self.parseMatchExpression(),
             .keyword_struct => self.parseAnonRecordType(),
@@ -1144,7 +1155,7 @@ fn isStatementNode(tag: Node.Tag) bool {
 }
 
 fn isBareControl(tag: Node.Tag) bool {
-    return tag == .if_expr or tag == .match_expr;
+    return tag == .if_expr or tag == .match_expr or tag == .block;
 }
 
 fn isPostfixNode(tag: Node.Tag) bool {

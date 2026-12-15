@@ -1,0 +1,16 @@
+// EXPECT: run 6
+main :: () -> u64 {
+    total: u64 = 0;
+    i: u64 = 0;
+    while i < 10 {
+        {
+            x := i * 2;
+            if x == 6 {
+                break;
+            }
+            total += x;
+        }
+        i += 1;
+    }
+    return total;
+}

@@ -952,6 +952,10 @@
       "members": [
         {
           "type": "SYMBOL",
+          "name": "block"
+        },
+        {
+          "type": "SYMBOL",
           "name": "local"
         },
         {
@@ -1138,8 +1142,17 @@
               ]
             },
             {
-              "type": "STRING",
-              "value": ".."
+              "type": "CHOICE",
+              "members": [
+                {
+                  "type": "STRING",
+                  "value": ".."
+                },
+                {
+                  "type": "STRING",
+                  "value": "..="
+                }
+              ]
             },
             {
               "type": "CHOICE",
@@ -1454,6 +1467,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "block"
+        },
+        {
+          "type": "SYMBOL",
           "name": "comptime_expression"
         },
         {
@@ -1612,8 +1629,17 @@
                 "name": "expression"
               },
               {
-                "type": "STRING",
-                "value": ".."
+                "type": "CHOICE",
+                "members": [
+                  {
+                    "type": "STRING",
+                    "value": ".."
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "..="
+                  }
+                ]
               },
               {
                 "type": "SYMBOL",
@@ -2485,6 +2511,18 @@
     [
       "declaration",
       "expression"
+    ],
+    [
+      "statement",
+      "expression"
+    ],
+    [
+      "expression",
+      "comptime_expression"
+    ],
+    [
+      "expression",
+      "arm"
     ]
   ],
   "precedences": [],

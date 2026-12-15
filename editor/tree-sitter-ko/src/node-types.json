@@ -250,6 +250,10 @@
           "named": true
         },
         {
+          "type": "block",
+          "named": true
+        },
+        {
           "type": "call_expression",
           "named": true
         },
@@ -688,6 +692,10 @@
           "named": true
         },
         {
+          "type": "block",
+          "named": true
+        },
+        {
           "type": "break_statement",
           "named": true
         },
@@ -946,6 +954,10 @@
   },
   {
     "type": "..",
+    "named": false
+  },
+  {
+    "type": "..=",
     "named": false
   },
   {

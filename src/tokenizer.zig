@@ -107,6 +107,7 @@ pub const Token = struct {
         colon_equal, // :=
         period, // .
         period_period, // ..
+        period_period_equal, // ..=
 
         pound, // #
         question_mark, // ?
@@ -670,8 +671,13 @@ pub const Tokenizer = struct {
                 self.byte_offset += 1;
                 switch (self.source[self.byte_offset]) {
                     '.' => {
-                        token.tag = .period_period;
                         self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .period_period_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .period_period;
+                        }
                     },
                     else => token.tag = .period,
                 }

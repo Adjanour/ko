@@ -1,0 +1,7 @@
+// EXPECT: run 7
+main :: () -> u64 {
+    return {
+        x: u64 = 3;
+        x + 4
+    };
+}

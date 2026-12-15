@@ -1,0 +1,7 @@
+// EXPECT: output 2 stdout="hello\n"
+import std.io;
+
+main :: () -> u64 {
+    io.print_line("hello");
+    return 2;
+}

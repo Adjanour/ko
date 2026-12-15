@@ -3,3 +3,4 @@ build.zig.zon
 zig-out/
 ko-out/
 ko_test_lines.txt
+ko_tokenizer_test_input.txt

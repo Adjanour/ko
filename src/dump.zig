@@ -103,6 +103,7 @@ fn writeOperation(writer: *std.Io.Writer, body: ir.Procedure, op: ir.Instruction
             try scalarType(writer, ty);
         },
         .optional_type => |operand| try writer.print("optional_type v{d}", .{operand}),
+        .fallible_type => |operand| try writer.print("fallible_type v{d}", .{operand}),
         .slice_type => |ctor| try writer.print("slice_type v{d}", .{ctor.operand}),
         .pointer_type => |ctor| try writer.print("pointer_type v{d}", .{ctor.operand}),
         .many_pointer_type => |ctor| try writer.print("many_pointer_type v{d}", .{ctor.operand}),

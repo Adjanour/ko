@@ -4849,6 +4849,10 @@ fn emitSourceObject(allocator: std.mem.Allocator, source: [:0]const u8) ![]u8 {
 }
 
 fn linkAndRun(allocator: std.mem.Allocator, object: []const u8, helper_c: ?[]const u8) !RunOutcome {
+    return linkAndRunArgs(allocator, object, helper_c, &.{});
+}
+
+fn linkAndRunArgs(allocator: std.mem.Allocator, object: []const u8, helper_c: ?[]const u8, exe_args: []const []const u8) !RunOutcome {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const io = std.testing.io;
@@ -4875,7 +4879,11 @@ fn linkAndRun(allocator: std.mem.Allocator, object: []const u8, helper_c: ?[]con
         std.debug.print("zig cc failed:\n{s}\n{s}\n", .{ compiled.stdout, compiled.stderr });
         return error.CompileFailed;
     }
-    const ran = try std.process.run(allocator, io, .{ .argv = &.{exe_path} });
+    var run_argv: std.ArrayList([]const u8) = .empty;
+    defer run_argv.deinit(allocator);
+    try run_argv.append(allocator, exe_path);
+    try run_argv.appendSlice(allocator, exe_args);
+    const ran = try std.process.run(allocator, io, .{ .argv = run_argv.items });
     return .{ .stdout = ran.stdout, .stderr = ran.stderr, .exited_cleanly = ran.term.success() };
 }
 
@@ -5640,6 +5648,67 @@ test "generated data structures run interpreted and natively" {
     try std.testing.expectEqualStrings("1218\n", outcome.stdout);
 }
 
+test "tokenizer example runs interpreted and natively with printed tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/tokenizer/main.ko", aa);
+    var failure: ?@import("modules.zig").Diagnostic = null;
+    const graph = try @import("modules.zig").load(io, aa, entry, &failure);
+    var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
+    var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
+    defer image.deinit();
+    var capture: std.Io.Writer.Allocating = .init(aa);
+    defer capture.deinit();
+    const files: @import("runtime.zig").Files = .{ .io = io, .allocator = aa, .out = &capture.writer };
+    var run_arena = std.heap.ArenaAllocator.init(allocator);
+    defer run_arena.deinit();
+    const sample_path = try std.Io.Dir.cwd().realPathFileAlloc(io, "examples/tokenizer/sample.ko", aa);
+    try std.testing.expectEqual(interpreter.Value{ .integer = 26 }, try image.runInArenaWithHost(&.{.{ .string = sample_path }}, files.host(), &run_arena));
+    const expected_program_output =
+        "Ident main\n" ++
+        "Op ::\n" ++
+        "Op (\n" ++
+        "Ident x\n" ++
+        "Op :\n" ++
+        "Ident u64\n" ++
+        "Op )\n" ++
+        "Op ->\n" ++
+        "Ident u64\n" ++
+        "Op {\n" ++
+        "Ident y\n" ++
+        "Op :=\n" ++
+        "Ident x\n" ++
+        "Op +\n" ++
+        "Number 41\n" ++
+        "Op ;\n" ++
+        "Ident return\n" ++
+        "Ident y\n" ++
+        "Op ;\n" ++
+        "Op .\n" ++
+        "Ident listing\n" ++
+        "Str \"hi\\n\"\n" ++
+        "Chr 'a'\n" ++
+        "Number 1\n" ++
+        "Op ..=\n" ++
+        "Number 4\n";
+    try std.testing.expectEqualStrings(expected_program_output, capture.written());
+    const module = try ir.lowerModule(allocator, &image.program, "main");
+    defer module.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try emitObject(allocator, &module, &aw.writer);
+    const object = try aw.toOwnedSlice();
+    defer allocator.free(object);
+    const outcome = try linkAndRunArgs(allocator, object, null, &.{sample_path});
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(outcome.exited_cleanly);
+    try std.testing.expectEqualStrings(expected_program_output ++ "26\n", outcome.stdout);
+}
+
 test "discard capture runs natively" {
     try expectX86(std.testing.allocator,
         \\main :: () -> u64 {
@@ -5752,7 +5821,7 @@ test "x86 emission traps checked overflow and division by zero" {
 
 const LlvmOutcome = struct { stdout: []u8, stderr: []u8, exited_cleanly: bool };
 
-fn linkRunLlvm(allocator: std.mem.Allocator, module: *const ir.Module) !LlvmOutcome {
+fn linkRunLlvm(allocator: std.mem.Allocator, module: *const ir.Module, exe_args: []const []const u8) !LlvmOutcome {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     try @import("llvm_backend.zig").emitModule(allocator, module, &aw.writer);
@@ -5773,7 +5842,11 @@ fn linkRunLlvm(allocator: std.mem.Allocator, module: *const ir.Module) !LlvmOutc
         std.debug.print("conformance zig cc failed:\n{s}{s}\n--- prog.ll ---\n{s}\n", .{ compiled.stdout, compiled.stderr, ll_text });
         return error.CompileFailed;
     }
-    const ran = try std.process.run(allocator, io, .{ .argv = &.{exe_path} });
+    var run_argv: std.ArrayList([]const u8) = .empty;
+    defer run_argv.deinit(allocator);
+    try run_argv.append(allocator, exe_path);
+    try run_argv.appendSlice(allocator, exe_args);
+    const ran = try std.process.run(allocator, io, .{ .argv = run_argv.items });
     return .{ .stdout = ran.stdout, .stderr = ran.stderr, .exited_cleanly = ran.term.success() };
 }
 
@@ -5801,11 +5874,36 @@ fn usesRuntimeReflection(data: []const u8) bool {
     return false;
 }
 
+fn decodeConformanceEscapes(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            i += 1;
+            try out.append(allocator, switch (raw[i]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                else => raw[i],
+            });
+        } else {
+            try out.append(allocator, raw[i]);
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_path: []const u8, data: []const u8) !void {
     const Expectation = enum { run, trap, reject };
     var kind: Expectation = undefined;
     var expected_value: i128 = 0;
+    var check_value = true;
     var expected_stderr: []const u8 = "";
+    var expected_stdout_raw: ?[]const u8 = null;
+    var arg_buf: [16][]const u8 = undefined;
+    var arg_count: usize = 0;
     var found = false;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
@@ -5813,15 +5911,82 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         if (!std.mem.startsWith(u8, trimmed, "// EXPECT:")) continue;
         const rest = std.mem.trim(u8, trimmed["// EXPECT:".len..], " \r\t");
         found = true;
-        if (std.mem.startsWith(u8, rest, "run ")) {
+        const is_run = std.mem.startsWith(u8, rest, "run ");
+        const is_output = std.mem.startsWith(u8, rest, "output ");
+        if (is_run or is_output) {
             kind = .run;
-            expected_value = std.fmt.parseInt(i128, std.mem.trim(u8, rest[4..], " \r\t"), 10) catch {
-                std.debug.print("conformance {s}: bad run expectation\n", .{case_name});
+            var cursor = std.mem.trim(u8, rest[if (is_run) 4 else 7..], " \r\t");
+            // Value token (or `-` for unchecked/unit return).
+            const value_end = std.mem.indexOfAny(u8, cursor, " \t") orelse cursor.len;
+            const value_token = cursor[0..value_end];
+            cursor = std.mem.trim(u8, cursor[value_end..], " \r\t");
+            if (!std.mem.eql(u8, value_token, "-")) {
+                expected_value = std.fmt.parseInt(i128, value_token, 10) catch {
+                    std.debug.print("conformance {s}: bad run expectation\n", .{case_name});
+                    return error.TestExpectedEqual;
+                };
+            } else {
+                check_value = false;
+            }
+            // Suffix parameters: args=a,b,c and stdout="...escapes...".
+            while (cursor.len != 0) {
+                if (std.mem.startsWith(u8, cursor, "args=")) {
+                    const arg_text = cursor[5..];
+                    const arg_end = std.mem.indexOfAny(u8, arg_text, " \t") orelse arg_text.len;
+                    const list = arg_text[0..arg_end];
+                    if (list.len != 0) {
+                        var parts = std.mem.splitScalar(u8, list, ',');
+                        while (parts.next()) |part| {
+                            if (arg_count >= arg_buf.len) return error.TestExpectedEqual;
+                            arg_buf[arg_count] = part;
+                            arg_count += 1;
+                        }
+                    }
+                    cursor = std.mem.trim(u8, arg_text[arg_end..], " \r\t");
+                } else if (std.mem.startsWith(u8, cursor, "stdout=\"")) {
+                    const body = cursor["stdout=\"".len..];
+                    var scan: usize = 0;
+                    var closing: usize = body.len;
+                    while (scan < body.len) {
+                        if (body[scan] == '\\') {
+                            scan += 2;
+                            continue;
+                        }
+                        if (body[scan] == '"') {
+                            closing = scan;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    expected_stdout_raw = body[0..closing];
+                    cursor = std.mem.trim(u8, body[closing + 1 ..], " \r\t");
+                } else {
+                    std.debug.print("conformance {s}: bad expectation suffix '{s}'\n", .{ case_name, cursor });
+                    return error.TestExpectedEqual;
+                }
+            }
+            if (is_output and expected_stdout_raw == null) {
+                std.debug.print("conformance {s}: output expectation needs stdout=\"...\"\n", .{case_name});
                 return error.TestExpectedEqual;
-            };
+            }
         } else if (std.mem.startsWith(u8, rest, "trap")) {
             kind = .trap;
-            expected_stderr = std.mem.trim(u8, rest[4..], " \r\t");
+            const after = std.mem.trim(u8, rest[4..], " \r\t");
+            if (std.mem.startsWith(u8, after, "args=")) {
+                const arg_end = std.mem.indexOfAny(u8, after[5..], " \t") orelse after.len - 5;
+                const list = after[5..][0..arg_end];
+                if (list.len != 0) {
+                    var parts = std.mem.splitScalar(u8, list, ',');
+                    while (parts.next()) |part| {
+                        if (arg_count >= arg_buf.len) return error.TestExpectedEqual;
+                        arg_buf[arg_count] = part;
+                        arg_count += 1;
+                    }
+                }
+                expected_stderr = std.mem.trim(u8, after[5 + arg_end ..], " \r\t");
+            } else {
+                expected_stderr = after;
+            }
         } else if (std.mem.eql(u8, rest, "reject")) {
             kind = .reject;
         } else {
@@ -5838,6 +6003,7 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
+    const case_args = arg_buf[0..arg_count];
     const io = std.testing.io;
     const entry = try std.Io.Dir.cwd().realPathFileAlloc(io, main_path, aa);
     var load_failure: ?@import("modules.zig").Diagnostic = null;
@@ -5864,20 +6030,46 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         std.debug.print("conformance {s}: expected reject but compiled\n", .{case_name});
         return error.TestExpectedEqual;
     }
+    // Argument values shared by the interpreter legs (native legs pass
+    // the raw strings as argv).
+    const arg_values = try aa.alloc(interpreter.Value, case_args.len);
+    for (arg_values, case_args) |*value, argument| value.* = .{ .string = argument };
+    const expected_stdout: ?[]u8 = if (expected_stdout_raw) |raw| try decodeConformanceEscapes(aa, raw) else null;
     if (kind == .run) {
-        const interpreted = try image.run();
-        if (interpreted != .integer or interpreted.integer != expected_value) {
+        // AST-interpreter leg with captured stdout.
+        var capture: std.Io.Writer.Allocating = .init(aa);
+        var err_capture: std.Io.Writer.Allocating = .init(aa);
+        const files: @import("runtime.zig").Files = .{ .io = io, .allocator = aa, .out = &capture.writer, .err_out = &err_capture.writer };
+        var run_arena = std.heap.ArenaAllocator.init(allocator);
+        defer run_arena.deinit();
+        const interpreted = try image.runInArenaWithHost(arg_values, files.host(), &run_arena);
+        if (check_value and (interpreted != .integer or interpreted.integer != expected_value)) {
             std.debug.print("conformance {s}: interpreter gave {any}, want {d}\n", .{ case_name, interpreted, expected_value });
             return error.TestExpectedEqual;
+        }
+        if (expected_stdout) |want| {
+            if (!std.mem.eql(u8, want, capture.written())) {
+                std.debug.print("conformance {s}: interpreter stdout '{s}', want '{s}'\n", .{ case_name, capture.written(), want });
+                return error.TestExpectedEqual;
+            }
         }
         // IR-interpreter leg.
         {
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
-            const ir_result = try image.runViaIr(null, &scratch);
-            if (ir_result != .integer or ir_result.integer != expected_value) {
+            var ir_capture: std.Io.Writer.Allocating = .init(scratch.allocator());
+            var ir_err: std.Io.Writer.Allocating = .init(scratch.allocator());
+            const ir_files: @import("runtime.zig").Files = .{ .io = io, .allocator = scratch.allocator(), .out = &ir_capture.writer, .err_out = &ir_err.writer };
+            const ir_result = try image.runViaIr(arg_values, ir_files.host(), &scratch);
+            if (check_value and (ir_result != .integer or ir_result.integer != expected_value)) {
                 std.debug.print("conformance {s}: IR interpreter gave {any}, want {d}\n", .{ case_name, ir_result, expected_value });
                 return error.TestExpectedEqual;
+            }
+            if (expected_stdout) |want| {
+                if (!std.mem.eql(u8, want, ir_capture.written())) {
+                    std.debug.print("conformance {s}: IR stdout '{s}', want '{s}'\n", .{ case_name, ir_capture.written(), want });
+                    return error.TestExpectedEqual;
+                }
             }
         }
         const module = try ir.lowerModule(allocator, &image.program, "main");
@@ -5887,15 +6079,20 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         try emitObject(allocator, &module, &aw.writer);
         const object = try aw.toOwnedSlice();
         defer allocator.free(object);
-        const outcome = try linkAndRun(allocator, object, null);
+        const outcome = try linkAndRunArgs(allocator, object, null, case_args);
         defer allocator.free(outcome.stdout);
         defer allocator.free(outcome.stderr);
         if (!outcome.exited_cleanly) {
             std.debug.print("conformance {s}: native trapped: {s}\n", .{ case_name, outcome.stderr });
             return error.TestExpectedEqual;
         }
-        const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{expected_value});
-        defer allocator.free(expected_text);
+        // Native stdout = program output + the shim's printed return value
+        // (only when the return value is checked).
+        const expected_text = if (check_value)
+            try std.fmt.allocPrint(allocator, "{s}{d}\n", .{ expected_stdout orelse "", expected_value })
+        else
+            try aa.dupe(u8, expected_stdout orelse "");
+        defer if (check_value) allocator.free(expected_text);
         if (!std.mem.eql(u8, expected_text, outcome.stdout)) {
             std.debug.print("conformance {s}: native gave '{s}', want '{s}'\n", .{ case_name, outcome.stdout, expected_text });
             return error.TestExpectedEqual;
@@ -5903,7 +6100,7 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         // LLVM leg (skipped for runtime-reflection cases: those host
         // procedures are undefined symbols on LLVM by design).
         if (!usesRuntimeReflection(data)) {
-            const llvm_outcome = try linkRunLlvm(allocator, &module);
+            const llvm_outcome = try linkRunLlvm(allocator, &module, case_args);
             defer allocator.free(llvm_outcome.stdout);
             defer allocator.free(llvm_outcome.stderr);
             if (!llvm_outcome.exited_cleanly or !std.mem.eql(u8, expected_text, llvm_outcome.stdout)) {
@@ -5914,10 +6111,14 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
         return;
     }
     // trap: interpreter must error, native must exit uncleanly.
-    if (image.run()) |value| {
-        std.debug.print("conformance {s}: interpreter returned {any}, want trap\n", .{ case_name, value });
-        return error.TestExpectedEqual;
-    } else |_| {}
+    {
+        var trap_arena = std.heap.ArenaAllocator.init(allocator);
+        defer trap_arena.deinit();
+        if (image.runInArenaWithHost(arg_values, null, &trap_arena)) |value| {
+            std.debug.print("conformance {s}: interpreter returned {any}, want trap\n", .{ case_name, value });
+            return error.TestExpectedEqual;
+        } else |_| {}
+    }
     const module = try ir.lowerModule(allocator, &image.program, "main");
     defer module.deinit(allocator);
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -5925,7 +6126,7 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
     try emitObject(allocator, &module, &aw.writer);
     const object = try aw.toOwnedSlice();
     defer allocator.free(object);
-    const outcome = try linkAndRun(allocator, object, null);
+    const outcome = try linkAndRunArgs(allocator, object, null, case_args);
     defer allocator.free(outcome.stdout);
     defer allocator.free(outcome.stderr);
     if (outcome.exited_cleanly) {
@@ -5940,7 +6141,7 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
     {
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
-        if (image.runViaIr(null, &scratch)) |value| {
+        if (image.runViaIr(arg_values, null, &scratch)) |value| {
             std.debug.print("conformance {s}: IR interpreter returned {any}, want trap\n", .{ case_name, value });
             return error.TestExpectedEqual;
         } else |_| {}
@@ -5948,7 +6149,7 @@ fn runConformanceCase(allocator: std.mem.Allocator, case_name: []const u8, main_
     // LLVM leg must also trap (reuse the module lowered above; skipped
     // for runtime-reflection cases, undefined symbols there by design).
     if (usesRuntimeReflection(data)) return;
-    const llvm_outcome = try linkRunLlvm(allocator, &module);
+    const llvm_outcome = try linkRunLlvm(allocator, &module, case_args);
     defer allocator.free(llvm_outcome.stdout);
     defer allocator.free(llvm_outcome.stderr);
     if (llvm_outcome.exited_cleanly) {

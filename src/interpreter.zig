@@ -719,7 +719,8 @@ const Frame = struct {
                 const lo_node, const hi_node = program.forest.pair(pattern);
                 const lo = (try self.eval(lo_node)).integer;
                 const hi = (try self.eval(hi_node)).integer;
-                return value.integer >= lo and value.integer < hi;
+                const inclusive = program.forest.tokenTag(program.forest.mainToken(pattern)) == .period_period_equal;
+                return value.integer >= lo and (if (inclusive) value.integer <= hi else value.integer < hi);
             },
             else => unreachable,
         }
@@ -899,6 +900,8 @@ const Frame = struct {
                     const start, const end = program.forest.pair(iterable);
                     cursor = (try self.eval(start)).integer;
                     limit = (try self.eval(end)).integer;
+                    if (program.forest.tokenTag(program.forest.mainToken(iterable)) == .period_period_equal)
+                        limit += 1;
                     break :blk null;
                 } else blk: {
                     const sequence = try self.eval(iterable);
@@ -1023,7 +1026,9 @@ const Frame = struct {
                 if (program.tag(subscript) == .range) {
                     const begin_node, const end_node = program.forest.pair(subscript);
                     const begin_value = (try self.eval(begin_node)).integer;
-                    const end_value = (try self.eval(end_node)).integer;
+                    var end_value = (try self.eval(end_node)).integer;
+                    if (program.forest.tokenTag(program.forest.mainToken(subscript)) == .period_period_equal)
+                        end_value += 1;
                     const begin = std.math.cast(usize, begin_value) orelse return error.IndexOutOfBounds;
                     const end = std.math.cast(usize, end_value) orelse return error.IndexOutOfBounds;
                     const len = if (base == .slice) base.slice.len else base.string.len;
@@ -1100,6 +1105,10 @@ const Frame = struct {
                     if (std.mem.eql(u8, name, "optional_type")) {
                         const payload = argument.type_value.primitive() orelse return error.InvalidTypeConstruction;
                         return .{ .type_value = .{ .optional = payload } };
+                    }
+                    if (std.mem.eql(u8, name, "fallible_type")) {
+                        const payload = argument.type_value.primitive() orelse return error.InvalidTypeConstruction;
+                        return .{ .type_value = .{ .fallible = payload } };
                     }
                     if (std.mem.eql(u8, name, "slice_type")) {
                         const preparation = program.preparation orelse return error.CompileTimeProcedure;

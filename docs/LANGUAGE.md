@@ -131,13 +131,14 @@ Examples:
 
 ```text
 ( ) { } [ ]
-, : :: := ; . ..
+, : :: := ; . .. ..=
 #
 =>
 ?
 ```
 
-`..` is the range operator. Declaration syntax uses `::` for named constants,
+`..` is the half-open range operator and `..=` its inclusive-end form.
+Declaration syntax uses `::` for named constants,
 types, and procedures, and `:=` for inferred local variables.
 
 ### Trivia
@@ -488,7 +489,10 @@ statement ::=
     | flow_stmt
     | while_stmt
     | for_stmt
+    | block_stmt
     | expr_stmt
+
+block_stmt ::= block ";"?
 
 inferred_decl ::= IDENT ":=" expression TERM
 
@@ -528,6 +532,13 @@ return value;
 ```
 
 Variables must be initialized when declared.
+
+A bare block statement (`{ ... }`, optionally terminated by `;`)
+introduces a nested scope: names declared inside are not visible after
+it, and `defer`s registered inside run when the block exits (including
+via `return`/`break`/`continue`). A block can also appear as an
+expression (`return { x := 3; x + 4 };`): its value is the tail
+expression, or unit when it falls through without one.
 
 `::` is the named-declaration form for constants, types, and procedures.
 `:=` declares a mutable local with an inferred type. `name: Type = value`
@@ -655,7 +666,10 @@ for i in 0..items.len {
 ```
 
 `a..b` is a half-open range: it contains `a` and excludes `b`.
-A range loop takes one binding, the current integer. Array and slice loops
+`a..=b` is the inclusive form: it contains both `a` and `b` (the exclusive
+limit used internally is `b + 1`, so an inclusive bound of the type's
+maximum is a degenerate edge). The same two forms apply to slicing
+(`s[1..=3]`). A range loop takes one binding, the current integer. Array and slice loops
 take one binding (the current element), or two: `for element, index in items`
 binds the element first and its `u64` index second. There is no index-first
 form and no two-binding range form; use a separate counter if you need one.
@@ -706,7 +720,7 @@ pattern ::=
       "_"
     | literal
     | "-" NUMBER
-    | range_literal ".." range_literal
+    | range_literal ( ".." | "..=" ) range_literal
     | IDENT
     | "." IDENT ( "(" pattern_list? ")" )?
 
@@ -731,8 +745,14 @@ An enum variant requires a leading dot:
 This avoids ambiguity between bindings and variant names.
 
 A range pattern matches integers `low <= value < high` (same exclusive-end
-semantics as range expressions). Bounds are integer or character literals
-and must satisfy `low < high`. Range patterns work at the top level of an
+semantics as range expressions). The inclusive form `low..=high` matches
+`low <= value <= high`. Bounds are integer or character literals and must
+satisfy `low < high` (or `low <= high` for the inclusive form); an
+exclusive `high` may be exactly the type maximum plus one (the
+full-range sentinel, e.g. `0..18446744073709551616` for `u64`), while an
+inclusive `high` must fit the scrutinee type. Interval coverage from
+literal and range rows can make an integer match exhaustive without a
+`_` arm. Range patterns work at the top level of an
 integer match and nested as enum payload patterns:
 
 ```ko
@@ -760,7 +780,7 @@ fallback ::= "return" expression? | "continue" | "break" | value_block | pipe
 
 pipe ::= range ( "|>" pipe_target )*
 
-range ::= binary ( ".." binary )?
+range ::= binary ( ( ".." | "..=" ) binary )?
 
 pipe_target ::= postfix
 
@@ -814,7 +834,7 @@ From lowest to highest:
 | --- | --- | --- |
 | Recovery | `or` | One per unparenthesized expression |
 | Pipeline | `\|>` | Left |
-| Range | `..` | One per unparenthesized range expression |
+| Range | `..` `..=` | One per unparenthesized range expression |
 | Boolean OR | `\|\|` | Left |
 | Boolean AND | `&&` | Left |
 | Bitwise OR | `\|` | Left |
@@ -1375,6 +1395,7 @@ main :: () -> u64 {
 ```
 
 - `optional_type(T)` constructs the same optional type as `?T`.
+- `fallible_type(T)` constructs the same fallible type as `!T`.
 - `slice_type(T)`, `pointer_type(T)`, `many_pointer_type(T)`, and
   `array_type(T, n)` construct the corresponding composite type. These are
   the building blocks for computed records with composite fields, e.g.

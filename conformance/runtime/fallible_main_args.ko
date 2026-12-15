@@ -1,0 +1,4 @@
+// EXPECT: run 5 args=hello
+main :: (word: string) -> !u64 {
+    return word.len;
+}

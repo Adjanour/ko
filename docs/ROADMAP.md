@@ -8,11 +8,12 @@ says where the project is going; `HANDOFF.md` says where it currently is.
   cross-engine arithmetic conformance, float formatting boundaries,
   JSON non-finite handling, signed hash keys, diagnostic ownership),
   tagged `experimental-checkpoint-1`.
-- **M1 — Independent conformance corpus.** In progress: 32 cases across
+- **M1 — Independent conformance corpus.** In progress: 42 cases across
   13 categories (incl. multi-file `modules` with `ko.deps`, `reflection`
-  runtime-lookup/handler/`compile_error` cases) run through the full
-  pipeline on interpreter + direct x86. Next increments: LLVM/IR legs in
-  the runner and wider case coverage per category.
+  runtime-lookup/handler/`compile_error` cases, argv/stdout/fallible-main
+  cases) run through the full pipeline on four engines (AST interpreter,
+  IR interpreter, direct x86, LLVM). Next increments: wider per-category
+  coverage (diagnostic kinds/spans, import cycles, more escape shapes).
 - **M2 — Rewrite foundations.** Source management, AST, declaration
   identities, types, dependencies — per `ARCHITECTURE.md` invariants.
 - **M3 — Core language execution.** Procedures, aggregates, control
@@ -22,8 +23,10 @@ says where the project is going; `HANDOFF.md` says where it currently is.
 - **M5 — Programmable compilation.** Compile-time execution, reflection,
   type construction, specialization (semantics in `COMPTIME.md`).
 - **M6 — Systems programming validation.** Data-structure library from
-  generated specializations; tokenizer → parser → bytecode VM → binary
-  protocol as successive Kō-written systems (see `EXPERIMENTS.md`).
+  generated specializations (hash map, `examples/datastructures` Vec/Set/
+  Queue done); tokenizer done (`examples/tokenizer`, returns `[]Token`
+  streams); parser → bytecode VM → binary protocol are the successive
+  Kō-written systems still ahead (see `EXPERIMENTS.md`).
 - **M7 — Self-hosting feasibility.** Evaluate remaining gaps once M6
   programs exist; no premature deadline.
 

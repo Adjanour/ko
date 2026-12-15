@@ -59,13 +59,17 @@ it is freed on the error path before the caller prints. (An earlier
 page-allocator version leaked per failure; acceptable for a short-lived
 CLI but wrong for a persistent compiler service.)
 
-## D4. Bare blocks are not statements (grammar aligned)
+## D4. Bare blocks are statements (superseded)
 
-The Tree-sitter grammar listed `$.block` as a statement; the real parser
-rejects bare blocks. Decision: align the grammar to the parser (bare
-blocks would need parser + checker + IR + interpreter support). Generated
-code scopes temporaries with `if true { ... }` meanwhile. Revisit only if
-a real scoping need appears that `if true` serves poorly.
+Originally the Tree-sitter grammar listed `$.block` as a statement while
+the real parser rejected bare blocks, and the decision was to align the
+grammar to the parser. Superseded: bare blocks are now implemented
+end to end (parser statement + block-expression primary, checker
+scoping, IR lowered scopes with per-block defer frames, interpreter
+block frames), because generated-code scoping with `if true { ... }`
+served poorly and real programs (the tokenizer/data-structure
+experiments) want plain lexical scopes. The Tree-sitter grammar lists
+`$.block` as both a statement and an expression again, in sync.
 
 ## D5. Inline diagnostic source mapping (chunk remapping)
 

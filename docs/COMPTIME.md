@@ -162,6 +162,7 @@ Builtins available in type contexts:
   fields. Computed records have layouts and reflection metadata but receive
   **no** `type_decl_checked` event (they have no declaration).
 - `optional_type(T)` — constructs `?T`.
+- `fallible_type(T)` — constructs `!T`.
 - `slice_type(T)`, `pointer_type(T)`, `many_pointer_type(T)`, `array_type(T, n)` —
   construct composite types (interned through the layout pass or the
   checker's type table), enabling computed records with composite fields.

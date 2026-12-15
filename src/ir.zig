@@ -41,6 +41,8 @@ pub const Instruction = struct {
         type_value: sema.ScalarType,
         /// `optional_type(T)` applied to a type value.
         optional_type: ValueId,
+        /// `fallible_type(T)` applied to a type value.
+        fallible_type: ValueId,
         /// `slice_type(T)` / `pointer_type(T)` / `many_pointer_type(T)`:
         /// intern a composite type for a type-value operand (site for
         /// preparation-service diagnostics).
@@ -396,7 +398,7 @@ pub const Procedure = struct {
                         } else if ((base_type != .slice and base_type != .many_pointer) or
                             !std.meta.eql(instruction.ty, self.instructions[store.value].ty)) return error.InvalidIr;
                     },
-                    .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate, .bit_not, .optional_type, .trim, .lowercase, .bytes_to_string => |value| {
+                    .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate, .bit_not, .optional_type, .fallible_type, .trim, .lowercase, .bytes_to_string => |value| {
                         if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                     },
                     .layout_size => |op| {
@@ -974,6 +976,16 @@ const Builder = struct {
                     _ = try self.expression(expression_node);
                 }
             },
+            .block => {
+                // Bare block statement: nested scope (own defer frame via
+                // lowerScoped), control rejoins at the join block and the
+                // remaining statements lower there.
+                const inner = try self.reserveBlock();
+                const join = try self.reserveBlock();
+                try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .jump = inner } });
+                try self.lowerScoped(inner, statement, join, loop, null);
+                try self.startBlock(join);
+            },
             .match_expr => {
                 // Bare match statement: arms lower into blocks, control rejoins
                 // at the match join block, and the loop continues there.
@@ -1117,7 +1129,13 @@ const Builder = struct {
                 const binding = try self.addLocal(bindings[0]);
                 const index_binding: ?LocalId = if (bindings.len == 2) try self.addLocal(bindings[1]) else null;
                 _ = try self.emitTyped(statement, counter_type, .{ .store_local = .{ .local = counter, .value = first } });
-                _ = try self.emitTyped(statement, counter_type, .{ .store_local = .{ .local = limit, .value = last } });
+                const limit_value = if (ast.tag(iterable) == .range and ast.tokenTag(ast.mainToken(iterable)) == .period_period_equal) blk2: {
+                    // Inclusive range: exclusive limit is hi+1 (wrapping;
+                    // hi == type max is the documented degenerate edge).
+                    const one = try self.emitTyped(statement, counter_type, .{ .constant = 1 });
+                    break :blk2 try self.emitTyped(statement, counter_type, .{ .wrapping_add = .{ last, one } });
+                } else last;
+                _ = try self.emitTyped(statement, counter_type, .{ .store_local = .{ .local = limit, .value = limit_value } });
 
                 const header = try self.reserveBlock();
                 const bind_block = try self.reserveBlock();
@@ -1649,10 +1667,16 @@ const Builder = struct {
             try self.expression(operands[0]);
         if (ast.tag(subscript) == .range) {
             const begin, const end = ast.pair(subscript);
+            const raw_end = try self.expression(end);
+            const end_value = if (ast.tokenTag(ast.mainToken(subscript)) == .period_period_equal) blk: {
+                const end_ty = self.instructions.items[raw_end].ty;
+                const one = try self.emitTyped(node, end_ty, .{ .constant = 1 });
+                break :blk try self.emitTyped(node, end_ty, .{ .wrapping_add = .{ raw_end, one } });
+            } else raw_end;
             return self.emit(node, .{ .subslice = .{
                 .base = base,
                 .begin = try self.expression(begin),
-                .end = try self.expression(end),
+                .end = end_value,
             } });
         }
         return self.emit(node, .{ .index = .{ .base = base, .subscript = try self.expression(subscript) } });
@@ -1761,6 +1785,9 @@ const Builder = struct {
             }
             if (std.mem.eql(u8, name, "optional_type")) {
                 return self.emit(node, .{ .optional_type = try self.expression(site.arguments.at(0)) });
+            }
+            if (std.mem.eql(u8, name, "fallible_type")) {
+                return self.emit(node, .{ .fallible_type = try self.expression(site.arguments.at(0)) });
             }
             if (std.mem.eql(u8, name, "slice_type")) {
                 return self.emit(node, .{ .slice_type = .{ .site = node, .operand = try self.expression(site.arguments.at(0)) } });
@@ -1980,12 +2007,14 @@ const Builder = struct {
             .pattern_range => {
                 const lo_node, const hi_node = ast.pair(pattern);
                 const lo = try self.expression(lo_node);
+                const inclusive = ast.tokenTag(ast.mainToken(pattern)) == .period_period_equal;
                 // An exclusive hi bound of exactly max+1 (const-folded
                 // sentinel, e.g. 2^64 for u64) is always true for values
                 // of the scrutinee type: skip the hi check entirely
                 // (the constant itself would truncate to 0 in width).
                 const value_ty = self.instructions.items[value].ty;
                 const hi_sentinel = blk: {
+                    if (inclusive) break :blk false;
                     const constant = self.program.checked.constantOf(hi_node) orelse break :blk false;
                     if (constant != .integer or value_ty != .integer) break :blk false;
                     const bits = interpreter.integerBits(value_ty);
@@ -2011,7 +2040,11 @@ const Builder = struct {
                         .else_block = check_hi,
                     } } });
                     try self.startBlock(check_hi);
-                    const below_hi = try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, hi } });
+                    const within_hi = if (inclusive)
+                        try self.emitTyped(pattern, .boolean, .{ .less_or_equal = .{ value, hi } })
+                    else
+                        try self.emitTyped(pattern, .boolean, .{ .less_than = .{ value, hi } });
+                    const below_hi = within_hi;
                     try self.finishActive(.{ .span = ast.span(pattern), .operation = .{ .branch = .{
                         .condition = below_hi,
                         .then_block = success,

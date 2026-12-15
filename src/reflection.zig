@@ -59,12 +59,12 @@ pub const Image = struct {
     /// Run `main` through the executable IR interpreter (differential
     /// conformance leg): lowers the image program and executes it with
     /// the reflection host, mirroring runInArenaWithHost's semantics.
-    pub fn runViaIr(image: *const Image, host: ?interpreter.Host, arena: *std.heap.ArenaAllocator) !Value {
+    pub fn runViaIr(image: *const Image, arguments: []const Value, host: ?interpreter.Host, arena: *std.heap.ArenaAllocator) !Value {
         const services: Services = .{ .tables = image.tables, .fallback = host, .modules = image.program.forest.modules };
         const allocator = arena.allocator();
         const module = try ir.lowerModule(allocator, &image.program, "main");
         defer module.deinit(allocator);
-        return ir_interpreter.run(&module, &.{}, .{
+        return ir_interpreter.run(&module, arguments, .{
             .frame_allocator = allocator,
             .value_allocator = allocator,
             .host = services.host(),

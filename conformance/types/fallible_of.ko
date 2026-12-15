@@ -1,0 +1,14 @@
+// EXPECT: run 42
+FallibleOf :: (T: type) -> type {
+    return fallible_type(T);
+}
+
+Result :: FallibleOf(u64);
+
+answer :: () -> Result {
+    return 42;
+}
+
+main :: () -> u64 {
+    return answer() or 0;
+}

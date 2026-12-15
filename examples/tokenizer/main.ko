@@ -1,0 +1,287 @@
+// Tokenizer for Kō-shaped source text (M6 Project 2 — see
+// docs/EXPERIMENTS.md). A hand-written scanner over a whole-file string
+// that returns the token stream: identifiers, numbers, strings, chars,
+// longest-match operators; line comments and whitespace skipped. Every
+// token carries its kind, byte span and 1-based line. Character classes
+// use inclusive range patterns; token kinds are an enum with a
+// match-based name function.
+//
+//   ko run examples/tokenizer/main.ko -- examples/tokenizer/sample.ko
+//
+// Prints one line per token ("<Kind> <text>") and returns the token count.
+
+import std.io;
+import std.strings;
+
+TokenKind :: enum {
+    Ident,
+    Number,
+    Str,
+    Chr,
+    Op,
+}
+
+Token :: struct { kind: TokenKind, start: u64, len: u64, line: u64 }
+
+is_ident :: (kind: TokenKind) -> bool {
+    return match kind {
+        .Ident => true,
+        _ => false,
+    };
+}
+
+is_digit :: (c: u8) -> bool {
+    return match c {
+        '0'..='9' => true,
+        _ => false,
+    };
+}
+
+is_ident_start :: (c: u8) -> bool {
+    return match c {
+        'A'..='Z' => true,
+        'a'..='z' => true,
+        '_' => true,
+        _ => false,
+    };
+}
+
+is_ident_part :: (c: u8) -> bool {
+    return is_ident_start(c) || is_digit(c);
+}
+
+is_space :: (c: u8) -> bool {
+    return match c {
+        ' ' => true,
+        '\t' => true,
+        '\r' => true,
+        '\n' => true,
+        _ => false,
+    };
+}
+
+kind_name :: (kind: TokenKind) -> string {
+    return match kind {
+        .Ident => "Ident",
+        .Number => "Number",
+        .Str => "Str",
+        .Chr => "Chr",
+        .Op => "Op",
+    };
+}
+
+// Longest operator starting at i (i is not an ident/number/quote start):
+// returns its byte length, or 1 for any single punctuation byte.
+op_len :: (source: string, i: u64) -> u64 {
+    rest := source[i..source.len];
+    if strings.starts_with(rest, "..=") {
+        return 3;
+    }
+    if strings.starts_with(rest, "::")
+        || strings.starts_with(rest, ":=")
+        || strings.starts_with(rest, "==")
+        || strings.starts_with(rest, "!=")
+        || strings.starts_with(rest, "<=")
+        || strings.starts_with(rest, ">=")
+        || strings.starts_with(rest, "&&")
+        || strings.starts_with(rest, "||")
+        || strings.starts_with(rest, "<<")
+        || strings.starts_with(rest, ">>")
+        || strings.starts_with(rest, "->")
+        || strings.starts_with(rest, "=>")
+        || strings.starts_with(rest, "+=")
+        || strings.starts_with(rest, "-=")
+        || strings.starts_with(rest, "*=")
+        || strings.starts_with(rest, "/=")
+        || strings.starts_with(rest, "..") {
+        return 2;
+    }
+    return 1;
+}
+
+// Growable token buffer: arena slice storage (fill_slice) with a length,
+// doubling growth — the same pattern as examples/datastructures Vec.
+TokenList :: struct { items: []Token, len: u64 }
+
+token_list_init :: () -> TokenList {
+    return TokenList { items: fill_slice(16, Token { kind: .Op, start: 0, len: 0, line: 0 }), len: 0 };
+}
+
+token_list_push :: (list: *TokenList, token: Token) -> void {
+    state := list.*;
+    if state.len == state.items.len {
+        grown: []Token = fill_slice(state.items.len * 2 + 16, Token { kind: .Op, start: 0, len: 0, line: 0 });
+        for j in 0..state.len {
+            grown[j] = state.items[j];
+        }
+        state.items = grown;
+    }
+    state.items[state.len] = token;
+    state.len += 1;
+    list.* = state;
+}
+
+// Scan `source` and return the token stream (spans index into `source`).
+scan :: (source: string) -> []Token {
+    list := token_list_init();
+    i: u64 = 0;
+    line: u64 = 1;
+    while i < source.len {
+        c := source[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if is_space(c) {
+            i += 1;
+            continue;
+        }
+        // Line comment: skip to (but not past) the newline.
+        if c == '/' && i + 1 < source.len && source[i + 1] == '/' {
+            while i < source.len && source[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        start := i;
+        token_line := line;
+        kind: TokenKind = .Op;
+        if is_ident_start(c) {
+            while i < source.len && is_ident_part(source[i]) {
+                i += 1;
+            }
+            kind = .Ident;
+        } else if is_digit(c) {
+            while i < source.len && (is_digit(source[i]) || source[i] == '_') {
+                i += 1;
+            }
+            // A '.' joins the number only when a digit follows, so
+            // `1..2` stays number, op, number; fraction digits and any
+            // trailing suffix letters are consumed too.
+            if i < source.len && source[i] == '.' && i + 1 < source.len && is_digit(source[i + 1]) {
+                i += 1;
+                while i < source.len && (is_digit(source[i]) || source[i] == '_') {
+                    i += 1;
+                }
+            }
+            kind = .Number;
+        } else if c == '"' {
+            i += 1;
+            while i < source.len && source[i] != '"' {
+                if source[i] == '\\' {
+                    i += 1;
+                }
+                if i < source.len {
+                    i += 1;
+                }
+            }
+            if i < source.len {
+                i += 1;
+            }
+            kind = .Str;
+        } else if c == '\'' {
+            i += 1;
+            while i < source.len && source[i] != '\'' {
+                if source[i] == '\\' {
+                    i += 1;
+                }
+                if i < source.len {
+                    i += 1;
+                }
+            }
+            if i < source.len {
+                i += 1;
+            }
+            kind = .Chr;
+        } else {
+            i += op_len(source, i);
+            kind = .Op;
+        }
+        token_list_push(&list, Token { kind: kind, start: start, len: i - start, line: token_line });
+    }
+    return list.items[0..list.len];
+}
+
+token_text :: (source: string, token: Token) -> string {
+    return source[token.start..token.start + token.len];
+}
+
+count_idents :: (tokens: []Token) -> u64 {
+    hits: u64 = 0;
+    for token in tokens {
+        if is_ident(token.kind) {
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+demo_source :: () -> string {
+    return "main :: (x: u64) -> u64 {\n    // answer\n    y := x + 41;\n    return y;\n.listing \"hi\\n\" 'a' 1..=4\n";
+}
+
+main :: (path: string) -> !u64 {
+    text := try io.read_text(path);
+    tokens := scan(text);
+    for token in tokens {
+        io.print_text(kind_name(token.kind));
+        io.print_text(" ");
+        io.print_line(token_text(text, token));
+    }
+    return tokens.len;
+}
+
+test stream_kinds_texts_and_lines :: () -> bool {
+    source := "a := 1;\nb := \"s\";\n";
+    tokens := scan(source);
+    // Ident(a) Op(:=) Number(1) Op(;) Ident(b) Op(:=) Str("s") Op(;) = 8
+    if tokens.len != 8 {
+        return false;
+    }
+    if !is_ident(tokens[0].kind) || token_text(source, tokens[0]) != "a" {
+        return false;
+    }
+    if token_text(source, tokens[2]) != "1" || tokens[4].line != 2 {
+        return false;
+    }
+    return token_text(source, tokens[6]) == "\"s\"" && count_idents(tokens) == 2;
+}
+
+test skips_comments_and_tracks_lines :: () -> bool {
+    source := "// nothing here\nx";
+    tokens := scan(source);
+    return tokens.len == 1 && is_ident(tokens[0].kind) && tokens[0].line == 2 && token_text(source, tokens[0]) == "x";
+}
+
+test string_escapes_and_longest_ops :: () -> bool {
+    source := "\"a\\\"b\" 'x' ..= ::";
+    tokens := scan(source);
+    return tokens.len == 4
+        && token_text(source, tokens[0]) == "\"a\\\"b\""
+        && token_text(source, tokens[2]) == "..="
+        && token_text(source, tokens[3]) == "::";
+}
+
+test number_dotdot_keeps_range_op :: () -> bool {
+    source := "1..2";
+    tokens := scan(source);
+    return tokens.len == 3
+        && token_text(source, tokens[0]) == "1"
+        && token_text(source, tokens[1]) == ".."
+        && token_text(source, tokens[2]) == "2";
+}
+
+test fraction_number_stays_one_token :: () -> bool {
+    source := "3.25";
+    tokens := scan(source);
+    return tokens.len == 1 && token_text(source, tokens[0]) == "3.25";
+}
+
+test tokenizes_a_real_file :: () -> !bool {
+    try io.write_text("ko_tokenizer_test_input.txt", demo_source());
+    text := try io.read_text("ko_tokenizer_test_input.txt");
+    tokens := scan(text);
+    // 26 tokens in demo_source (see sample.ko), 9 of them identifiers.
+    return tokens.len == 26 && count_idents(tokens) == 9 && token_text(text, tokens[0]) == "main";
+}

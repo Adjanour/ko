@@ -373,6 +373,12 @@ const Activation = struct {
                 const inner = payload.type_value.primitive() orelse return error.InvalidTypeConstruction;
                 break :blk .{ .type_value = .{ .optional = inner } };
             },
+            .fallible_type => |operand| blk: {
+                const payload = value[operand];
+                if (payload != .type_value) return error.InvalidIr;
+                const inner = payload.type_value.primitive() orelse return error.InvalidTypeConstruction;
+                break :blk .{ .type_value = .{ .fallible = inner } };
+            },
             .slice_type => |op| blk: {
                 const payload = value[op.operand];
                 if (payload != .type_value) return error.InvalidIr;

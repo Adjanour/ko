@@ -1,0 +1,8 @@
+// EXPECT: run 10
+main :: () -> u64 {
+    total: i64 = 0;
+    for i in 1..=4 {
+        total += i;
+    }
+    return u64(total);
+}

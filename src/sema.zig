@@ -452,7 +452,7 @@ const Resolver = struct {
                 const is_builtin = self.forest.tag(callee) == .identifier and blk: {
                     const name = self.forest.tokenText(nameToken(self.forest, callee));
                     break :blk self.lookup(callee, name) == null and (numericType(name) != null or
-                        std.mem.eql(u8, name, "fail") or std.mem.eql(u8, name, "optional_type") or
+                        std.mem.eql(u8, name, "fail") or std.mem.eql(u8, name, "optional_type") or std.mem.eql(u8, name, "fallible_type") or
                         std.mem.eql(u8, name, "slice_type") or std.mem.eql(u8, name, "pointer_type") or
                         std.mem.eql(u8, name, "many_pointer_type") or std.mem.eql(u8, name, "array_type") or
                         std.mem.eql(u8, name, "layout_size") or std.mem.eql(u8, name, "record_type_of") or
@@ -1390,7 +1390,13 @@ const ScalarChecker = struct {
             if (self.forest.nodeModule(descriptor.declaration) == key.module and std.mem.eql(u8, key.name, descriptor.name))
                 return .{ .enumeration = descriptor.type_id };
         }
-        return (try self.typeAlias(node)) orelse self.fail(node, .unsupported_syntax);
+        const alias_ty = (try self.typeAlias(node)) orelse return self.fail(node, .unsupported_syntax);
+        // Computed wrapper aliases (optional_type/fallible_type) need
+        // their layout interned for the backends; source-written ?T/!T
+        // annotations were already interned by the layouts pass.
+        if (alias_ty == .optional or alias_ty == .fallible or alias_ty == .fallible_optional)
+            _ = try self.typeIdForCreate(node, alias_ty);
+        return alias_ty;
     }
 
     fn typeAlias(self: *ScalarChecker, node: Ast.NodeId) Error!?ScalarType {
@@ -1420,6 +1426,8 @@ const ScalarChecker = struct {
         _ = try self.checkExpr(node, .meta_type);
         const value = try self.evaluateCheckedExpression(node);
         if (value != .type_value) return self.fail(node, .compile_time_type_required);
+        if (value.type_value == .optional or value.type_value == .fallible or value.type_value == .fallible_optional)
+            _ = try self.typeIdForCreate(node, value.type_value);
         return value.type_value;
     }
 
@@ -1491,7 +1499,37 @@ const ScalarChecker = struct {
             error.InvalidScalar => return error.InvalidComputedFieldType,
         };
         if (value != .type_value) return null;
-        return typeIdOf(value.type_value);
+        // Wrapper type values (optional_type/fallible_type aliases) have
+        // no primitive TypeId: intern the wrapper so its layout exists in
+        // the type table the backends consume.
+        switch (value.type_value) {
+            .optional => |payload| {
+                const payload_id = typeIdOf(payload.scalar()) orelse return null;
+                return layouts.internWrapper(.{ .kind = .optional, .payload = payload_id }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return null;
+                };
+            },
+            .fallible => |payload| {
+                const payload_id = typeIdOf(payload.scalar()) orelse return null;
+                return layouts.internWrapper(.{ .kind = .fallible, .payload = payload_id }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return null;
+                };
+            },
+            .fallible_optional => |payload| {
+                const payload_id = typeIdOf(payload.scalar()) orelse return null;
+                const inner = layouts.internWrapper(.{ .kind = .optional, .payload = payload_id }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return null;
+                };
+                return layouts.internWrapper(.{ .kind = .fallible, .payload = inner }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return null;
+                };
+            },
+            else => return typeIdOf(value.type_value),
+        }
     }
 
     fn resolveComputedField(
@@ -1611,6 +1649,11 @@ const ScalarChecker = struct {
                         return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type);
                     break :blk try self.internOptional(call.arguments.at(index * 2 + 1), payload_id);
                 },
+                .fallible => |payload| blk: {
+                    const payload_id = typeIdOf(payload.scalar()) orelse
+                        return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type);
+                    break :blk try self.internFallible(call.arguments.at(index * 2 + 1), payload_id);
+                },
                 else => typeIdOf(arguments[index * 2 + 1].type_value) orelse
                     return self.fail(call.arguments.at(index * 2 + 1), .invalid_computed_field_type),
             };
@@ -1714,7 +1757,15 @@ const ScalarChecker = struct {
     }
 
     fn internOptional(self: *ScalarChecker, node: Ast.NodeId, payload: records.TypeId) Error!records.TypeId {
-        const wrapped: records.WrappedType = .{ .kind = .optional, .payload = payload };
+        return self.internWrapped(node, .optional, payload);
+    }
+
+    fn internFallible(self: *ScalarChecker, node: Ast.NodeId, payload: records.TypeId) Error!records.TypeId {
+        return self.internWrapped(node, .fallible, payload);
+    }
+
+    fn internWrapped(self: *ScalarChecker, node: Ast.NodeId, kind: @FieldType(records.WrappedType, "kind"), payload: records.TypeId) Error!records.TypeId {
+        const wrapped: records.WrappedType = .{ .kind = kind, .payload = payload };
         if (self.active_layouts) |layouts| {
             return layouts.internWrapper(wrapped) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1750,6 +1801,17 @@ const ScalarChecker = struct {
             const payload_id = typeIdOf(ty.optional.scalar()) orelse
                 return self.fail(node, .invalid_computed_field_type);
             return self.internOptional(node, payload_id);
+        }
+        if (ty == .fallible) {
+            const payload_id = typeIdOf(ty.fallible.scalar()) orelse
+                return self.fail(node, .invalid_computed_field_type);
+            return self.internFallible(node, payload_id);
+        }
+        if (ty == .fallible_optional) {
+            const payload_id = typeIdOf(ty.fallible_optional.scalar()) orelse
+                return self.fail(node, .invalid_computed_field_type);
+            const inner = try self.internOptional(node, payload_id);
+            return self.internFallible(node, inner);
         }
         return self.fail(node, .invalid_computed_field_type);
     }
@@ -2093,6 +2155,7 @@ const ScalarChecker = struct {
                     returns = true;
                 },
                 .if_expr => returns = (try self.checkIfStatement(statement)) or returns,
+                .block => returns = (try self.checkBlock(statement, false, null) == .returns) or returns,
                 .match_expr => returns = (try self.checkMatch(statement, false, null) == .returns) or returns,
                 .while_stmt => {
                     const parts = self.children(statement);
@@ -2314,7 +2377,7 @@ const ScalarChecker = struct {
         };
     }
 
-    fn checkRangeBound(self: *ScalarChecker, node: Ast.NodeId, ty: ScalarType, is_hi: bool) Error!void {
+    fn checkRangeBound(self: *ScalarChecker, node: Ast.NodeId, ty: ScalarType, allow_sentinel: bool) Error!void {
         self.types[node.file][node.index] = ty;
         const literal = if (self.forest.tag(node) == .pattern_negative_number) self.forest.child(node) else node;
         const token = self.forest.mainToken(literal);
@@ -2340,7 +2403,7 @@ const ScalarChecker = struct {
                 // u64 magnitude, so retry as i128 for that spelling.
                 const sentinel_value: i128 = if (signed) @as(i128, 1) << (bits - 1) else @as(i128, 1) << bits;
                 const value = decodeInteger(self.spelling(literal), self.forest.tag(node) == .pattern_negative_number) catch |err| blk: {
-                    if (err == error.OutOfRange and is_hi and !signed and self.forest.tag(node) != .pattern_negative_number) {
+                    if (err == error.OutOfRange and allow_sentinel and !signed and self.forest.tag(node) != .pattern_negative_number) {
                         var buf: [64]u8 = undefined;
                         var out_len: usize = 0;
                         for (self.spelling(literal)) |ch| {
@@ -2359,7 +2422,7 @@ const ScalarChecker = struct {
                     });
                 };
                 if (!integerFits(ty.integer, value)) {
-                    if (!(is_hi and value == sentinel_value)) return self.fail(node, .out_of_range);
+                    if (!(allow_sentinel and value == sentinel_value)) return self.fail(node, .out_of_range);
                 }
                 self.constants.?[node.file][node.index] = .{ .integer = value };
             },
@@ -2394,13 +2457,14 @@ const ScalarChecker = struct {
             .pattern_range => {
                 if (ty != .integer) return self.fail(node, .expected_integer);
                 const lo_node, const hi_node = self.forest.pair(node);
+                const inclusive = self.forest.tokenTag(self.forest.mainToken(node)) == .period_period_equal;
                 // Bounds use the scrutinee type, except an exclusive hi
                 // bound may be exactly max+1 (full-range sentinel).
                 try self.checkRangeBound(lo_node, ty, false);
-                try self.checkRangeBound(hi_node, ty, true);
+                try self.checkRangeBound(hi_node, ty, !inclusive);
                 const lo = self.constants.?[lo_node.file][lo_node.index].?.integer;
                 const hi = self.constants.?[hi_node.file][hi_node.index].?.integer;
-                if (lo >= hi) return self.fail(node, .invalid_range_pattern);
+                if (if (inclusive) lo > hi else lo >= hi) return self.fail(node, .invalid_range_pattern);
                 return;
             },
             .pattern_literal, .pattern_negative_number => {
@@ -2563,9 +2627,11 @@ const ScalarChecker = struct {
                             const pattern = row_pattern.?;
                             if (self.checker.forest.tag(pattern) == .pattern_range) {
                                 const lo_node, const hi_node = self.checker.forest.pair(pattern);
+                                const inclusive = self.checker.forest.tokenTag(self.checker.forest.mainToken(pattern)) == .period_period_equal;
+                                const hi_value = self.checker.constants.?[hi_node.file][hi_node.index].?.integer;
                                 try intervals.append(self.checker.allocator, .{
                                     .lo = self.checker.constants.?[lo_node.file][lo_node.index].?.integer,
-                                    .hi = self.checker.constants.?[hi_node.file][hi_node.index].?.integer,
+                                    .hi = if (inclusive) hi_value + 1 else hi_value,
                                 });
                             } else {
                                 const value = self.checker.constants.?[pattern.file][pattern.index].?.integer;
@@ -2918,6 +2984,7 @@ const ScalarChecker = struct {
             return .{ .integer = .u64 };
         }
         if (self.isUnboundName(site.callee, "optional_type") or
+            self.isUnboundName(site.callee, "fallible_type") or
             self.isUnboundName(site.callee, "slice_type") or
             self.isUnboundName(site.callee, "pointer_type") or
             self.isUnboundName(site.callee, "many_pointer_type"))
@@ -3318,6 +3385,16 @@ const ScalarChecker = struct {
                 break :blk try self.checkReference(node, declaration);
             },
             .grouped_expr => try self.checkExpr(self.forest.child(node), expected),
+            .block => blk: {
+                // Block expression: value is the tail expression, or unit
+                // when the block falls through without one.
+                const result = try self.checkBlock(node, true, expected);
+                break :blk switch (result) {
+                    .value => |value_ty| value_ty,
+                    .returns => expected orelse return self.fail(node, .no_branch_value),
+                    .falls_through => .unit,
+                };
+            },
             .comptime_expr => blk: {
                 // Evaluate the operand at compile time (like a named
                 // constant) and fold the result into the constants table;

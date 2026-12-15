@@ -13,6 +13,11 @@ module.exports = grammar({
     [$.while_statement, $.expression],
     [$.if_expression, $.expression],
     [$.declaration, $.expression],
+    // A leading `{` block is a statement (bare block) or an expression
+    // (block expression) depending on context; GLR resolves both.
+    [$.statement, $.expression],
+    [$.expression, $.comptime_expression],
+    [$.expression, $.arm],
   ],
 
   rules: {
@@ -41,24 +46,24 @@ module.exports = grammar({
     field: $ => seq(repeat($.directive), $.identifier, ':', $.type),
     enum_type: $ => seq('enum', repeat($.directive), '{', list($.variant), '}'),
     block: $ => seq('{', repeat(choice($.declaration, $.statement)), '}'),
-    // Note: bare blocks are not statements in Kō (the real parser rejects
-    // them); $.block appears only as a body. Kept in sync with parser.zig.
-    statement: $ => choice($.local, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
+    // Bare blocks are statements (nested scopes) and block expressions
+    // are primaries. Kept in sync with parser.zig.
+    statement: $ => choice($.block, $.local, $.while_statement, $.for_statement, $.return_statement, $.defer_statement, $.break_statement, $.continue_statement, $.assignment, seq($.expression, optional(';'))),
 
     while_statement: $ => seq('while', $.expression, optional(prec.dynamic(1, seq('|', choice($.identifier, '_'), '|'))), $.block),
     for_statement: $ => seq('for', $.identifier, repeat(seq(',', $.identifier)), 'in', $.expression, $.block),
 
-    pattern: $ => choice($.identifier, seq(choice($.number, $.character, seq('-', $.number)), '..', choice($.number, $.character, seq('-', $.number))), $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
+    pattern: $ => choice($.identifier, seq(choice($.number, $.character, seq('-', $.number)), choice('..', '..='), choice($.number, $.character, seq('-', $.number))), $.literal, seq('-', $.number), seq('.', $.identifier, optional(seq('(', list($.pattern), ')'))), '_'),
     return_statement: $ => seq('return', optional($.expression), ';'),
     defer_statement: $ => seq('defer', $.statement),
     break_statement: $ => seq('break', ';'),
     continue_statement: $ => seq('continue', ';'),
     assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>=', '+%=', '-%=', '*%='), $.expression, ';'),
-    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.struct_type, $.if_expression, $.match_expression, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
+    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.struct_type, $.if_expression, $.match_expression, $.block, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
     comptime_expression: $ => seq('comptime', choice($.block, $.expression)),
     binary_expression: $ => choice(
       prec.right(1, seq($.expression, 'or', choice($.expression, $.block, 'break', 'continue', seq('return', optional($.expression))))),
-      ...[['|>'], ['..'], ['||'], ['&&'], ['|'], ['^'], ['&'], ['==', '!='], ['<', '>', '<=', '>='], ['<<', '>>'], ['+', '-', '+%', '-%'], ['*', '/', '%', '*%']]
+      ...[['|>'], ['..', '..='], ['||'], ['&&'], ['|'], ['^'], ['&'], ['==', '!='], ['<', '>', '<=', '>='], ['<<', '>>'], ['+', '-', '+%', '-%'], ['*', '/', '%', '*%']]
         .map((ops, i) => prec.left(i + 2, seq($.expression, ops.length === 1 ? ops[0] : choice(...ops), $.expression))),
     ),
     unary_expression: $ => prec(14, seq(choice('!', '-', '&', '~', 'try'), $.expression)),
