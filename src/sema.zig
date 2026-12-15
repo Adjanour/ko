@@ -337,6 +337,14 @@ const Resolver = struct {
     }
 
     fn bindTypeName(self: *Resolver, node: Ast.NodeId, start: Ast.TokenId, end: Ast.TokenId) ?ResolutionDiagnostic {
+        // Single names resolve through scopes first (type parameters like
+        // `T` in `struct { first: T }` are locals, not globals).
+        if (end.index == start.index + 1) {
+            if (self.lookup(node, self.forest.tokenText(start))) |declaration| {
+                self.bindings[node.file][node.index] = declaration;
+                return null;
+            }
+        }
         const key = self.forest.scopedPath(start, end) orelse return null;
         const declaration = self.globals.lookupScoped(key) orelse return null;
         if (!self.forest.isVisibleFrom(declaration, self.forest.nodeModule(node)))
@@ -392,6 +400,10 @@ const Resolver = struct {
             .literal => {},
             .array_literal => for (self.children(node)) |element| {
                 if (try self.resolveExpr(element)) |diagnostic| return diagnostic;
+            },
+            .anon_record_type => for (self.children(node)) |child| {
+                if (self.forest.tag(child) != .field) continue;
+                if (try self.resolveAnnotation(self.children(child)[self.children(child).len - 1])) |diagnostic| return diagnostic;
             },
             .enum_literal => {},
             .return_stmt => if (data == .node) return self.resolveExpr(self.forest.child(node)),
@@ -580,7 +592,7 @@ fn numericType(name: []const u8) ?ScalarType {
     return null;
 }
 
-fn builtinType(name: []const u8) ?ScalarType {
+pub fn builtinType(name: []const u8) ?ScalarType {
     if (std.mem.eql(u8, name, "void")) return .unit;
     if (std.mem.eql(u8, name, "bool")) return .boolean;
     if (std.mem.eql(u8, name, "string")) return .string;
@@ -880,6 +892,7 @@ pub const ProcedurePreparation = struct {
     prepare: *const fn (*anyopaque, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!void,
     layout_size: ?*const fn (*anyopaque, []const u8, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!usize = null,
     construct_record: ?*const fn (*anyopaque, Ast.NodeId, []const Value) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    construct_anon_record: ?*const fn (*anyopaque, Ast.NodeId, []const ScalarType) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_slice: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_pointer: ?*const fn (*anyopaque, Ast.NodeId, bool, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_array: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId, u32) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
@@ -990,6 +1003,7 @@ pub fn checkFile(
         }
     }
     defer checker.computed_record_ids.deinit(allocator);
+    defer checker.anon_record_ids.deinit(allocator);
     var record_arena = std.heap.ArenaAllocator.init(allocator);
     defer if (!succeeded) record_arena.deinit();
     const layout_allocator = if (mode == .layouts) allocator else record_arena.allocator();
@@ -1148,6 +1162,30 @@ pub fn checkScalarProcedure(
     return .{ .types = types };
 }
 
+const AnonRecordKey = struct {
+    fields: []const records.FieldSpec,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: AnonRecordKey) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            for (key.fields) |field| {
+                std.hash.autoHash(&hasher, field.type_id);
+                std.hash.autoHash(&hasher, field.name.len);
+                hasher.update(field.name);
+            }
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, left: AnonRecordKey, right: AnonRecordKey) bool {
+            if (left.fields.len != right.fields.len) return false;
+            for (left.fields, right.fields) |a, b| {
+                if (a.type_id != b.type_id or !std.mem.eql(u8, a.name, b.name)) return false;
+            }
+            return true;
+        }
+    };
+};
+
 const ComputedRecordKey = struct {
     constructor: Ast.NodeId,
     fields: []const records.FieldSpec,
@@ -1184,6 +1222,9 @@ const ScalarChecker = struct {
     target: records.TargetLayout = .native,
     computed_records: std.ArrayList(records.Descriptor) = .empty,
     computed_record_ids: std.HashMapUnmanaged(ComputedRecordKey, records.TypeId, ComputedRecordKey.Context, 80) = .empty,
+    /// Structural cache for anonymous record types: identical field lists
+    /// (from any site) share one computed record id.
+    anon_record_ids: std.HashMapUnmanaged(AnonRecordKey, records.TypeId, AnonRecordKey.Context, 80) = .empty,
     evaluating: ?[][]bool = null,
     /// Per-declaration taint for references derived from a local's storage (`&local`,
     /// `&local.field`, local array views). Tainted references may be borrowed as call
@@ -1286,16 +1327,44 @@ const ScalarChecker = struct {
     }
 
     fn annotation(self: *ScalarChecker, node: Ast.NodeId) Error!ScalarType {
+        if (self.forest.tag(node) == .anon_record_type) return self.anonRecordType(node);
         const token = self.forest.mainToken(node);
         switch (self.forest.tag(node)) {
             .type_slice, .type_array, .type_pointer, .type_many_pointer => |tag| {
-                if (node.file >= self.record_types.annotation_types.len or node.index >= self.record_types.annotation_types[node.file].len) return self.fail(node, .unsupported_syntax);
-                const id = self.record_types.annotation_types[node.file][node.index] orelse return self.fail(node, .unsupported_syntax);
+                if (node.file < self.record_types.annotation_types.len and node.index < self.record_types.annotation_types[node.file].len) {
+                    if (self.record_types.annotation_types[node.file][node.index]) |id| {
+                        return switch (tag) {
+                            .type_slice => .{ .slice = id },
+                            .type_array => .{ .array = id },
+                            .type_pointer => .{ .pointer = id },
+                            .type_many_pointer => .{ .many_pointer = id },
+                            else => unreachable,
+                        };
+                    }
+                }
+                // Fallback for composites the layout pass couldn't resolve
+                // (e.g. [2]T with a type-parameter element): resolve the
+                // element through the checker and intern here.
                 return switch (tag) {
-                    .type_slice => .{ .slice = id },
-                    .type_array => .{ .array = id },
-                    .type_pointer => .{ .pointer = id },
-                    .type_many_pointer => .{ .many_pointer = id },
+                    .type_slice => blk: {
+                        const elem_ty = try self.checkAnnotation(self.forest.child(node));
+                        const elem_id = try self.typeIdForCreate(node, elem_ty);
+                        break :blk .{ .slice = try internSliceType(self, node, elem_id) };
+                    },
+                    .type_pointer, .type_many_pointer => blk: {
+                        const elem_ty = try self.checkAnnotation(self.forest.child(node));
+                        const elem_id = try self.typeIdForCreate(node, elem_ty);
+                        const id = try internPointerType(self, node, tag == .type_many_pointer, elem_id);
+                        break :blk if (tag == .type_many_pointer) .{ .many_pointer = id } else .{ .pointer = id };
+                    },
+                    .type_array => blk: {
+                        const length_node, const element_node = self.forest.pair(node);
+                        const len = (try self.evaluateArrayLength(length_node)) orelse
+                            return self.fail(length_node, .invalid_array_length);
+                        const elem_ty = try self.checkAnnotation(element_node);
+                        const elem_id = try self.typeIdForCreate(element_node, elem_ty);
+                        break :blk .{ .array = try internArrayType(self, node, elem_id, len) };
+                    },
                     else => unreachable,
                 };
             },
@@ -1673,6 +1742,70 @@ const ScalarChecker = struct {
         };
         self.record_types.wrappers = grown;
         return @fromBackingInt(records.wrapper_base + @as(u32, @intCast(grown.len - 1)));
+    }
+
+    fn typeIdForCreate(self: *ScalarChecker, node: Ast.NodeId, ty: ScalarType) Error!records.TypeId {
+        if (typeIdOf(ty)) |id| return id;
+        if (ty == .optional) {
+            const payload_id = typeIdOf(ty.optional.scalar()) orelse
+                return self.fail(node, .invalid_computed_field_type);
+            return self.internOptional(node, payload_id);
+        }
+        return self.fail(node, .invalid_computed_field_type);
+    }
+
+    /// Construct (or fetch from the structural cache) the computed record
+    /// for an anonymous struct type node from already-resolved field types.
+    fn anonRecordIdFromTypes(self: *ScalarChecker, node: Ast.NodeId, field_types: []const ScalarType) Error!records.TypeId {
+        var fields: std.ArrayList(records.FieldSpec) = .empty;
+        defer fields.deinit(self.allocator);
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(self.allocator);
+        var field_index: usize = 0;
+        for (self.children(node)) |child| {
+            if (self.forest.tag(child) != .field) continue;
+            const name = self.spelling(child);
+            if (!validFieldName(name)) return self.fail(child, .invalid_computed_field_name);
+            if ((try names.getOrPut(self.allocator, name)).found_existing)
+                return self.fail(child, .duplicate_computed_field_name);
+            const type_id = try self.typeIdForCreate(child, field_types[field_index]);
+            field_index += 1;
+            try fields.append(self.allocator, .{
+                .name = try self.constant_allocator.dupe(u8, name),
+                .type_id = type_id,
+            });
+        }
+        const key: AnonRecordKey = .{ .fields = fields.items };
+        if (self.anon_record_ids.get(key)) |existing| return existing;
+        const saved = try self.constant_allocator.dupe(records.FieldSpec, fields.items);
+        const id = self.appendComputedRecord(saved) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.RecursiveRecordLayout => return self.fail(node, .layout_dependency_cycle),
+            error.InvalidComputedFieldType => return error.InvalidScalar,
+            else => {
+                const failure = self.fail(node, .invalid_record);
+                self.diagnostic.record_error = err;
+                return failure;
+            },
+        };
+        try self.anon_record_ids.put(self.allocator, .{ .fields = saved }, id);
+        return id;
+    }
+
+    fn constructAnonRecord(context: *anyopaque, node: Ast.NodeId, field_types: []const ScalarType) Error!records.TypeId {
+        const self: *ScalarChecker = @ptrCast(@alignCast(context));
+        return self.anonRecordIdFromTypes(node, field_types);
+    }
+
+    /// Resolve an anonymous struct type node to its computed record type.
+    fn anonRecordType(self: *ScalarChecker, node: Ast.NodeId) Error!ScalarType {
+        var field_types: std.ArrayList(ScalarType) = .empty;
+        defer field_types.deinit(self.allocator);
+        for (self.children(node)) |child| {
+            if (self.forest.tag(child) != .field) continue;
+            try field_types.append(self.allocator, try self.checkAnnotation(self.children(child)[self.children(child).len - 1]));
+        }
+        return .{ .record = try self.anonRecordIdFromTypes(node, field_types.items) };
     }
 
     fn appendComputedRecord(self: *ScalarChecker, fields: []const records.FieldSpec) records.RecordLayouts.LayoutError!records.TypeId {
@@ -2572,6 +2705,7 @@ const ScalarChecker = struct {
                 else => null,
             },
             .grouped_expr, .negate, .bit_not => self.concreteType(self.forest.child(node)),
+            .anon_record_type => null,
             .dereference => blk: {
                 const base = (try self.concreteType(self.forest.child(node))) orelse break :blk null;
                 if (base != .pointer) break :blk null;
@@ -3014,6 +3148,7 @@ const ScalarChecker = struct {
             .prepare = prepareProcedure,
             .layout_size = computedLayoutSize,
             .construct_record = constructRecord,
+            .construct_anon_record = constructAnonRecord,
             .intern_slice = internSliceType,
             .intern_pointer = internPointerType,
             .intern_array = internArrayType,
@@ -3388,6 +3523,29 @@ const ScalarChecker = struct {
                 const operand = try self.checkExpr(self.forest.child(node), expected);
                 if (operand != .integer) return self.fail(node, .expected_numeric);
                 break :blk operand;
+            },
+            .anon_record_type => blk: {
+                if (!self.allow_type_values) return self.fail(node, .compile_time_type_required);
+                // Validate names now; construction is deferred to evaluation
+                // (field types may mention type parameters, as with
+                // record_type_of arguments).
+                var names: std.StringHashMapUnmanaged(void) = .empty;
+                defer names.deinit(self.allocator);
+                for (self.children(node)) |child| {
+                    if (self.forest.tag(child) != .field) continue;
+                    const name = self.spelling(child);
+                    if (!validFieldName(name)) return self.fail(child, .invalid_computed_field_name);
+                    if ((try names.getOrPut(self.allocator, name)).found_existing)
+                        return self.fail(child, .duplicate_computed_field_name);
+                    // Call-typed fields (SliceOf(T), PairOf(u64), ...): check
+                    // as meta expressions so IR types are populated. Pure
+                    // type-syntax fields are validated at evaluation time.
+                    const field_children = self.children(child);
+                    const field_type = field_children[field_children.len - 1];
+                    if (self.forest.tag(field_type) == .call)
+                        _ = try self.checkExpr(field_type, .meta_type);
+                }
+                break :blk .meta_type;
             },
             .bit_and, .bit_or, .bit_xor, .wrapping_add, .wrapping_sub, .wrapping_mul => blk: {
                 const operand_type = (try self.concreteType(node)) orelse expected orelse default_integer;

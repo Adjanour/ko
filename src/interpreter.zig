@@ -419,6 +419,7 @@ fn evaluateConstantWithHostAndBudget(
                 .context = preparation.context,
                 .layout_size = preparation.layout_size,
                 .construct_record = preparation.construct_record,
+                .construct_anon_record = preparation.construct_anon_record,
                 .intern_slice = preparation.intern_slice,
                 .intern_pointer = preparation.intern_pointer,
                 .intern_array = preparation.intern_array,
@@ -724,6 +725,65 @@ const Frame = struct {
         }
     }
 
+    /// Evaluate a type node to a type value (see ir.typeValueExpression).
+    fn evalTypeValue(self: *Frame, node: Ast.NodeId) Error!Value {
+        const program = self.program;
+        const forest = &program.forest;
+        return switch (forest.tag(node)) {
+            .type_named => blk: {
+                if (program.checked.bindingOf(node)) |binding| {
+                    if (forest.tag(binding) == .parameter) {
+                        if (self.locals.get(binding)) |value| break :blk value;
+                    }
+                }
+                const start = forest.mainToken(node);
+                const end = forest.tokenData(node);
+                const key = forest.scopedPath(start, end) orelse return error.InvalidTypeConstruction;
+                if (end.index == start.index + 1) {
+                    if (sema.builtinType(key.name)) |ty| break :blk .{ .type_value = ty };
+                }
+                if (program.checked.record_types.namedRecord(key)) |id|
+                    break :blk .{ .type_value = .{ .record = id } };
+                for (program.checked.enums) |descriptor| {
+                    if (forest.nodeModule(descriptor.declaration) == key.module and std.mem.eql(u8, descriptor.name, key.name))
+                        break :blk .{ .type_value = .{ .enumeration = descriptor.type_id } };
+                }
+                if (program.checked.typeOf(node)) |ty| break :blk .{ .type_value = ty };
+                return error.InvalidTypeConstruction;
+            },
+            .type_slice, .type_pointer, .type_many_pointer => blk: {
+                const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                const elem_value = try self.evalTypeValue(forest.child(node));
+                if (elem_value != .type_value) return error.InvalidTypeConstruction;
+                const elem = sema.typeIdOf(elem_value.type_value) orelse return error.InvalidTypeConstruction;
+                break :blk switch (forest.tag(node)) {
+                    .type_slice => .{ .type_value = .{ .slice = try (preparation.intern_slice orelse return error.CompileTimeProcedure)(preparation.context, node, elem) } },
+                    .type_pointer => .{ .type_value = .{ .pointer = try (preparation.intern_pointer orelse return error.CompileTimeProcedure)(preparation.context, node, false, elem) } },
+                    else => .{ .type_value = .{ .many_pointer = try (preparation.intern_pointer orelse return error.CompileTimeProcedure)(preparation.context, node, true, elem) } },
+                };
+            },
+            .type_optional => blk: {
+                const elem_value = try self.evalTypeValue(forest.child(node));
+                if (elem_value != .type_value) return error.InvalidTypeConstruction;
+                const payload = elem_value.type_value.primitive() orelse return error.InvalidTypeConstruction;
+                break :blk .{ .type_value = .{ .optional = payload } };
+            },
+            .type_array => blk: {
+                const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                const intern = preparation.intern_array orelse return error.CompileTimeProcedure;
+                const length_node, const element_node = forest.pair(node);
+                const elem_value = try self.evalTypeValue(element_node);
+                if (elem_value != .type_value) return error.InvalidTypeConstruction;
+                const elem = sema.typeIdOf(elem_value.type_value) orelse return error.InvalidTypeConstruction;
+                const len_value = try self.eval(length_node);
+                if (len_value != .integer or len_value.integer < 0) return error.InvalidTypeConstruction;
+                const len = std.math.cast(u32, len_value.integer) orelse return error.InvalidTypeConstruction;
+                break :blk .{ .type_value = .{ .array = try intern(preparation.context, node, elem, len) } };
+            },
+            else => self.eval(node),
+        };
+    }
+
     fn eval(self: *Frame, node: Ast.NodeId) Error!Value {
         const program = self.program;
         if (program.checked.constantOf(node)) |value| return value;
@@ -746,6 +806,20 @@ const Frame = struct {
                 // operand here yields the same value in the interpreter.
                 if (program.checked.constantOf(node)) |value| return value;
                 return self.eval(program.forest.child(node));
+            },
+            .anon_record_type => {
+                const preparation = program.preparation orelse return error.CompileTimeProcedure;
+                const construct = preparation.construct_anon_record orelse return error.CompileTimeProcedure;
+                var field_types: std.ArrayList(sema.ScalarType) = .empty;
+                defer field_types.deinit(program.allocator);
+                for (program.children(node)) |child| {
+                    if (program.forest.tag(child) != .field) continue;
+                    const field_children = program.children(child);
+                    const field_value = try self.evalTypeValue(field_children[field_children.len - 1]);
+                    if (field_value != .type_value) return error.InvalidTypeConstruction;
+                    try field_types.append(program.allocator, field_value.type_value);
+                }
+                return .{ .type_value = .{ .record = try construct(preparation.context, node, field_types.items) } };
             },
             .comptime_stmt => {
                 if (program.checked.constantOf(node) != null) return .unit;

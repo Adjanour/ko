@@ -16,13 +16,13 @@
 //   ko run examples/hashmap/main.ko
 
 HashMapOf :: (K: type, V: type) -> type {
-    return record_type_of(
-        "keys", slice_type(K),
-        "vals", slice_type(V),
-        "used", slice_type(bool),
-        "count", u64,
-        "cap", u64,
-    );
+    return struct {
+        keys: slice_type(K),
+        vals: slice_type(V),
+        used: slice_type(bool),
+        count: u64,
+        cap: u64,
+    };
 }
 
 StringU64Map :: HashMapOf(string, u64);

@@ -12,6 +12,7 @@ module.exports = grammar({
     // `|ident| {` shape is present (mirrors parser.zig lookahead).
     [$.while_statement, $.expression],
     [$.if_expression, $.expression],
+    [$.declaration, $.expression],
   ],
 
   rules: {
@@ -19,7 +20,7 @@ module.exports = grammar({
     comptime_declaration: $ => seq('comptime', $.block),
     import_declaration: $ => seq('import', $.module_path, ';'),
     module_path: $ => seq($.identifier, repeat(seq('.', $.identifier))),
-    declaration: $ => seq(optional(choice('private', 'test', 'comptime', 'extern')), $.identifier, '::', choice($.procedure, $.struct_type, $.enum_type, seq($.expression, ';'))),
+    declaration: $ => seq(optional(choice('private', 'test', 'comptime', 'extern')), $.identifier, '::', choice($.procedure, prec.dynamic(1, $.struct_type), $.enum_type, seq($.expression, ';'))),
     external: $ => seq('extern', $.identifier, '::', '(', optional($.parameters), ')', optional(seq('->', $.type)), ';'),
     directive: $ => seq('#', $.identifier, optional(seq('(', list($.expression), ')'))),
     variant: $ => seq($.identifier, optional(seq('(', list($.field), ')'))),
@@ -28,6 +29,7 @@ module.exports = grammar({
     parameters: $ => seq($.parameter, repeat(seq(',', $.parameter)), optional(',')),
     parameter: $ => seq($.identifier, ':', $.type),
     type: $ => choice(
+      $.struct_type,
       seq($.module_path, optional(seq('(', list($.expression), ')'))),
       seq(choice('?', '!', '*'), $.type),
       seq('[', ']', $.type),
@@ -52,7 +54,7 @@ module.exports = grammar({
     break_statement: $ => seq('break', ';'),
     continue_statement: $ => seq('continue', ';'),
     assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>=', '+%=', '-%=', '*%='), $.expression, ';'),
-    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.if_expression, $.match_expression, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
+    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.struct_type, $.if_expression, $.match_expression, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
     comptime_expression: $ => seq('comptime', choice($.block, $.expression)),
     binary_expression: $ => choice(
       prec.right(1, seq($.expression, 'or', choice($.expression, $.block, 'break', 'continue', seq('return', optional($.expression))))),

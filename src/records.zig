@@ -390,7 +390,13 @@ pub fn checkTypesWithResolver(
             const tree_tags = forest.trees[file].nodes.items(.tag);
             for (tree_tags, 0..) |tag, index| switch (tag) {
                 .type_slice, .type_array, .type_optional, .type_error_union, .type_pointer, .type_many_pointer => {
-                    nodes[index] = try layouts.resolveType(.{ .file = @intCast(file), .index = @intCast(index) });
+                    // Unresolvable here (e.g. element is a type parameter
+                    // instantiated later): leave null; annotation() falls
+                    // back to resolving/interning at check time.
+                    nodes[index] = layouts.resolveType(.{ .file = @intCast(file), .index = @intCast(index) }) catch |err| switch (err) {
+                        error.UnknownFieldType => null,
+                        else => return err,
+                    };
                 },
                 else => {},
             };

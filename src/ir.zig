@@ -54,6 +54,9 @@ pub const Instruction = struct {
         layout_size: struct { name: ValueId, site: Ast.NodeId },
         /// `record_type_of(name, T, ...)` over evaluated name/type argument pairs.
         construct_record: struct { site: Ast.NodeId, arguments: Range },
+        /// Anonymous struct type expression over evaluated field type values
+        /// (field names come from the site node's field children).
+        anon_record_type: struct { site: Ast.NodeId, fields: Range },
         /// ASCII whitespace trim / lowercase over a string or byte slice operand.
         trim: ValueId,
         lowercase: ValueId,
@@ -411,6 +414,14 @@ pub const Procedure = struct {
                             op.arguments.count > self.operands.len - op.arguments.start)
                             return error.InvalidIr;
                         for (self.operands[op.arguments.start..][0..op.arguments.count]) |value| {
+                            if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
+                        }
+                    },
+                    .anon_record_type => |op| {
+                        if (op.fields.start > self.operands.len or
+                            op.fields.count > self.operands.len - op.fields.start)
+                            return error.InvalidIr;
+                        for (self.operands[op.fields.start..][0..op.fields.count]) |value| {
                             if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                         }
                     },
@@ -1543,6 +1554,17 @@ const Builder = struct {
             },
             .dereference => self.emit(node, .{ .dereference = try self.expression(ast.child(node)) }),
             .logical_and, .logical_or => self.lowerShortCircuit(node, tag == .logical_and),
+            .anon_record_type => blk: {
+                var operands: std.ArrayList(ValueId) = .empty;
+                defer operands.deinit(self.allocator);
+                for (ast.children(node)) |child| {
+                    if (ast.tag(child) != .field) continue;
+                    const field_children = ast.children(child);
+                    try operands.append(self.allocator, try self.typeValueExpression(field_children[field_children.len - 1]));
+                }
+                const range = try self.appendOperands(operands.items);
+                break :blk self.emit(node, .{ .anon_record_type = .{ .site = node, .fields = range } });
+            },
             .logical_not, .negate, .bit_not => blk: {
                 const operand = try self.expression(ast.child(node));
                 break :blk self.emit(node, switch (tag) {
@@ -1650,6 +1672,60 @@ const Builder = struct {
             self.lowerArrayView(operand, ty.array)
         else
             self.expression(operand);
+    }
+
+    /// Evaluate a type node to a type value: parameters load their bound
+    /// type, named types become type_value constants, and composites reuse
+    /// the constructor IR ops.
+    fn typeValueExpression(self: *Builder, node: Ast.NodeId) anyerror!ValueId {
+        const ast = &self.program.forest;
+        return switch (ast.tag(node)) {
+            .type_named => blk: {
+                if (self.program.checked.bindingOf(node)) |binding| {
+                    if (ast.tag(binding) == .parameter) {
+                        const local = self.locals.get(binding) orelse return error.UnsupportedIrOperation;
+                        break :blk try self.emitTyped(node, .meta_type, .{ .load_local = local });
+                    }
+                }
+                const start = ast.mainToken(node);
+                const end = ast.tokenData(node);
+                const key = ast.scopedPath(start, end) orelse return error.UnsupportedIrOperation;
+                if (end.index == start.index + 1) {
+                    if (sema.builtinType(key.name)) |ty| break :blk try self.emitTyped(node, .meta_type, .{ .type_value = ty });
+                }
+                if (self.program.checked.record_types.namedRecord(key)) |id|
+                    break :blk try self.emitTyped(node, .meta_type, .{ .type_value = .{ .record = id } });
+                for (self.program.checked.enums) |descriptor| {
+                    if (ast.nodeModule(descriptor.declaration) == key.module and std.mem.eql(u8, descriptor.name, key.name))
+                        break :blk try self.emitTyped(node, .meta_type, .{ .type_value = .{ .enumeration = descriptor.type_id } });
+                }
+                // Computed alias: fall back to the checked type if recorded.
+                if (self.program.checked.typeOf(node)) |ty|
+                    break :blk try self.emitTyped(node, .meta_type, .{ .type_value = ty });
+                return error.UnsupportedIrOperation;
+            },
+            .type_slice => self.emitTyped(node, .meta_type, .{ .slice_type = .{ .site = node, .operand = try self.typeValueExpression(ast.child(node)) } }),
+            .type_pointer => self.emitTyped(node, .meta_type, .{ .pointer_type = .{ .site = node, .operand = try self.typeValueExpression(ast.child(node)) } }),
+            .type_many_pointer => self.emitTyped(node, .meta_type, .{ .many_pointer_type = .{ .site = node, .operand = try self.typeValueExpression(ast.child(node)) } }),
+            .type_optional => self.emitTyped(node, .meta_type, .{ .optional_type = try self.typeValueExpression(ast.child(node)) }),
+            .type_array => blk: {
+                const length_node, const element_node = ast.pair(node);
+                const len_value = if (self.program.checked.constantOf(length_node)) |constant| blk2: {
+                    if (constant != .integer) return error.UnsupportedIrOperation;
+                    break :blk2 try self.emitTyped(length_node, .{ .integer = .u64 }, .{ .constant = constant.integer });
+                } else if (ast.tag(length_node) == .literal) blk2: {
+                    const parsed = sema.integerLiteral(ast.spelling(length_node), false, .u64) catch return error.UnsupportedIrOperation;
+                    break :blk2 try self.emitTyped(length_node, .{ .integer = .u64 }, .{ .constant = parsed });
+                } else
+                    try self.expression(length_node);
+                break :blk self.emitTyped(node, .meta_type, .{ .array_type = .{
+                    .site = node,
+                    .elem = try self.typeValueExpression(element_node),
+                    .len = len_value,
+                } });
+            },
+            else => self.expression(node),
+        };
     }
 
     fn lowerCall(self: *Builder, node: Ast.NodeId) !ValueId {

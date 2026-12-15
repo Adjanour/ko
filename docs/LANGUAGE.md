@@ -1381,6 +1381,13 @@ main :: () -> u64 {
   `HashMapOf :: (K: type, V: type) -> type { return record_type_of("keys", slice_type(K), ...); }`
   (see `examples/hashmap/main.ko`). Element types must have a host TypeId
   denotation (primitives, records, enums, and already-constructed composites).
+
+Anonymous struct types are the readable spelling of the common case and
+can appear anywhere a type is expected — in return position (`return
+struct { first: T, second: T };`), in annotations, and nested as field
+types. They construct a computed record with structural identity (like
+`record_type_of` with the same fields) and are how generic utilities are
+written in practice (`PairOf`, `HashMapOf`, `VecOf`).
 - `record_type_of(name, T, ...)` accepts one or more ordered field name and
   type pairs. Its fields can be scalar or record types. Names must be distinct
   identifiers. The constructor expression and the ordered field names and

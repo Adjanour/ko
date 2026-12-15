@@ -134,8 +134,12 @@
               "name": "procedure"
             },
             {
-              "type": "SYMBOL",
-              "name": "struct_type"
+              "type": "PREC_DYNAMIC",
+              "value": 1,
+              "content": {
+                "type": "SYMBOL",
+                "name": "struct_type"
+              }
             },
             {
               "type": "SYMBOL",
@@ -536,6 +540,10 @@
     "type": {
       "type": "CHOICE",
       "members": [
+        {
+          "type": "SYMBOL",
+          "name": "struct_type"
+        },
         {
           "type": "SEQ",
           "members": [
@@ -1431,6 +1439,10 @@
         {
           "type": "SYMBOL",
           "name": "struct_literal"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "struct_type"
         },
         {
           "type": "SYMBOL",
@@ -2468,6 +2480,10 @@
     ],
     [
       "if_expression",
+      "expression"
+    ],
+    [
+      "declaration",
       "expression"
     ]
   ],

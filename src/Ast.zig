@@ -408,6 +408,7 @@ pub const Node = struct {
         // Aggregate and procedure definitions
         directive,
         struct_type,
+        anon_record_type,
         enum_type,
         field,
         variant,

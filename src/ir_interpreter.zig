@@ -38,6 +38,7 @@ pub const CompileTimeServices = struct {
     context: *anyopaque,
     layout_size: ?*const fn (*anyopaque, []const u8, Ast.NodeId) error{ InvalidScalar, OutOfMemory }!usize = null,
     construct_record: ?*const fn (*anyopaque, Ast.NodeId, []const Value) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
+    construct_anon_record: ?*const fn (*anyopaque, Ast.NodeId, []const sema.ScalarType) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_slice: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_pointer: ?*const fn (*anyopaque, Ast.NodeId, bool, records.TypeId) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
     intern_array: ?*const fn (*anyopaque, Ast.NodeId, records.TypeId, u32) error{ InvalidScalar, OutOfMemory }!records.TypeId = null,
@@ -417,6 +418,19 @@ const Activation = struct {
                 for (arguments, self.rangeOperands(op.arguments)) |*argument, operand| argument.* = value[operand];
                 const site = op.site;
                 break :blk .{ .type_value = .{ .record = try construct(services.context, site, arguments) } };
+            },
+            .anon_record_type => |op| blk: {
+                const services = self.runner.options.compile_time orelse return error.CompileTimeProcedure;
+                const construct = services.construct_anon_record orelse return error.CompileTimeProcedure;
+                const field_types = try self.runner.options.frame_allocator.alloc(sema.ScalarType, self.rangeOperands(op.fields).len);
+                defer self.runner.options.frame_allocator.free(field_types);
+                for (field_types, self.rangeOperands(op.fields)) |*field_ty, operand| {
+                    const payload = value[operand];
+                    if (payload != .type_value) return error.InvalidIr;
+                    field_ty.* = payload.type_value;
+                }
+                const site = op.site;
+                break :blk .{ .type_value = .{ .record = try construct(services.context, site, field_types) } };
             },
             .parameter => blk: {
                 const slot = self.parameter_slots[id];

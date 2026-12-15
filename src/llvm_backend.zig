@@ -1633,7 +1633,7 @@ const Emitter = struct {
                     try self.loadWrapperPayload(try self.valueSlot(operand), self.scalarTypeOf(operand), id);
                 },
                 .numeric_cast => |operand| try self.emitCast(id, operand),
-                .type_value, .optional_type, .layout_size, .construct_record, .slice_type, .pointer_type, .many_pointer_type, .array_type => return error.UnsupportedIrOperation,
+                .type_value, .optional_type, .layout_size, .construct_record, .slice_type, .pointer_type, .many_pointer_type, .array_type, .anon_record_type => return error.UnsupportedIrOperation,
                 .parameter => {
                     const arg = self.param_slots[id];
                     if (arg == std.math.maxInt(usize)) return error.InvalidIr;

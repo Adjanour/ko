@@ -194,7 +194,7 @@ pub const Parser = struct {
 
         // Only `()` and `(name: Type` commit to a procedure; other parentheses start an expression.
         const definition = switch (self.peek()) {
-            .keyword_struct => try self.parseStructType(),
+            .keyword_struct => try self.parseStructType(.struct_type),
             .keyword_enum => try self.parseEnumType(),
             .l_paren => if (self.isProcedureSignature())
                 try self.parseProcedure(false)
@@ -260,7 +260,7 @@ pub const Parser = struct {
         return self.addNode(.parameter, name, .{ .node = parameter_type });
     }
 
-    fn parseStructType(self: *Parser) ParseError!NodeIndex {
+    fn parseStructType(self: *Parser, tag: Node.Tag) ParseError!NodeIndex {
         const struct_token = try self.expect(.keyword_struct);
         var children: std.ArrayList(NodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -278,7 +278,13 @@ pub const Parser = struct {
             if (self.token_cursor == field_start) return self.fail(.expected_token, .comma);
         }
         _ = try self.expect(.r_brace);
-        return self.addNodeWithChildren(.struct_type, struct_token, children.items);
+        return self.addNodeWithChildren(tag, struct_token, children.items);
+    }
+
+    /// Anonymous record type used as a type expression, e.g.
+    /// `return struct { first: T, second: T };` in a type procedure.
+    fn parseAnonRecordType(self: *Parser) ParseError!NodeIndex {
+        return self.parseStructType(.anon_record_type);
     }
 
     fn parseEnumType(self: *Parser) ParseError!NodeIndex {
@@ -385,6 +391,7 @@ pub const Parser = struct {
                 }
                 return self.addNode(.type_named, main_token, .{ .token = path_end });
             },
+            .keyword_struct => return self.parseAnonRecordType(),
             .question_mark => blk: {
                 _ = self.advance();
                 break :blk .type_optional;
@@ -932,6 +939,7 @@ pub const Parser = struct {
             .l_paren => self.parseGroupedExpression(),
             .keyword_if => self.parseIfExpression(),
             .keyword_match => self.parseMatchExpression(),
+            .keyword_struct => self.parseAnonRecordType(),
             .invalid => self.fail(.expected_expression, null),
             else => self.fail(.expected_expression, null),
         };

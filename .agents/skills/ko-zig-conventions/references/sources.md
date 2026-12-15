@@ -1,0 +1,17 @@
+# Source observations and adaptations
+
+Inspected Ghostty main at commit `5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e` on 2026-12-15. These are observations from representative files, not an exhaustive survey or an official Ghostty coding standard. This skill contains original guidance and examples, not copied upstream implementations.
+
+| Source | Observed pattern | Kō adaptation |
+|---|---|---|
+| [Terminal.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/Terminal.zig) | File-level primary type, grouped imports, fields with domain-specific docs, scoped logging | Type-centric files, contract documentation, subsystem-local logs |
+| [Parser.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/Parser.zig) | Explicit state/action types, state-transition commentary, in-file behavioral tests, documented borrowed payload lifetime | Model lexical/parser states directly; test transitions and borrowed data |
+| [Screen.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/Screen.zig) | Allocator/I/O dependency fields, tracked-state invariants | Explicit dependencies and ownership contracts |
+| [Termio.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/termio/Termio.zig) | Arena-backed temporary state, failure cleanup and named lifecycle functions | Phase-scoped allocation and explicit ownership transfer |
+| [terminal/main.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/main.zig), [renderer.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/renderer.zig) | Explicit export surfaces; target-selected rendering implementation | Stable subsystem boundaries and isolated target lowering |
+| [formatter.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/formatter.zig) | Types and options grouped in a namespace; resource/representation tradeoffs documented | Group related types; state layout, output and lifetime contracts |
+| [osc.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/terminal/osc.zig) | Tagged command union; protocol documentation and links | Domain-specific tagged unions and reference specifications |
+| [fastmem.zig](https://github.com/ghostty-org/ghostty/blob/5a4fa5eb335133a856d44c4929dfd7c8ca81cf0e/src/fastmem.zig) | Small low-level functions with explicit cost/algorithm rationale | Document and measure performance tradeoffs |
+| [HACKING.md](https://github.com/ghostty-org/ghostty/blob/main/HACKING.md), [AGENTS.md](https://github.com/ghostty-org/ghostty/blob/main/AGENTS.md) | Project-specific build, formatting and targeted test guidance | Keep instructions tied to actual Kō tooling |
+
+Kō baseline inspected: [main at 3b1ed5a](https://github.com/Adjanour/ko/tree/3b1ed5a), notably [Ast.zig](https://github.com/Adjanour/ko/blob/3b1ed5a/src/Ast.zig) and [tokenizer.zig](https://github.com/Adjanour/ko/blob/3b1ed5a/src/tokenizer.zig). The index-based, data-oriented AST and lexical token naming are already compatible with these principles. Rules about conformance testing, type identity, compiler state, and staging are Kō-specific proposals derived from its own engineering review, not claims about Ghostty policy.

@@ -119,6 +119,14 @@ fn writeOperation(writer: *std.Io.Writer, body: ir.Procedure, op: ir.Instruction
             }
             try writer.writeByte(')');
         },
+        .anon_record_type => |ctor| {
+            try writer.print("anon_record_type(", .{});
+            for (body.operands[ctor.fields.start..][0..ctor.fields.count], 0..) |value, index| {
+                if (index != 0) try writer.writeAll(", ");
+                try writer.print("v{d}", .{value});
+            }
+            try writer.writeByte(')');
+        },
         .load_local => |local| try writer.print("load local {d}", .{local}),
         .array_view => |local| try writer.print("array_view local {d}", .{local}),
         .address_of => |local| try writer.print("address_of local {d}", .{local}),

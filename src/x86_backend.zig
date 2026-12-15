@@ -5582,6 +5582,21 @@ test "native module reflection resolves imports and traps out of range" {
     }
 }
 
+test "anonymous struct types construct generically and natively" {
+    try expectX86(std.testing.allocator,
+        \\SliceOf :: (T: type) -> type { return slice_type(T); }
+        \\PairOf :: (T: type) -> type { return struct { first: T, second: T }; }
+        \\Box :: (T: type) -> type { return struct { items: SliceOf(T), one: T, fixed: [2]T }; }
+        \\PairU64 :: PairOf(u64);
+        \\BoxU64 :: Box(u64);
+        \\main :: () -> u64 {
+        \\    p := PairU64 { first: 20, second: 22 };
+        \\    b := BoxU64 { items: fill_slice(1, 3), one: 4, fixed: [5, 6] };
+        \\    return p.first + p.second + b.items[0] + b.one + b.fixed[0] + b.fixed[1];
+        \\}
+    , null, "60\n");
+}
+
 test "discard capture runs natively" {
     try expectX86(std.testing.allocator,
         \\main :: () -> u64 {

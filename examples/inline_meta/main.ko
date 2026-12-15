@@ -28,7 +28,7 @@ ScoreType :: () -> type {
 Player :: struct { level: u8, score: ScoreType() }
 
 PairOf :: (T: type) -> type {
-    return record_type_of("first", T, "second", T);
+    return struct { first: T, second: T };
 }
 
 PairU64 :: PairOf(u64);
