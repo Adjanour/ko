@@ -55,9 +55,13 @@ including growth past initial capacity. Generated code obeys the normal
 ownership pattern (`*Map` copy-out/write-back, arena-backed slices).
 Verified interpreted + native (111). See DESIGN_DECISIONS D1.
 
-Hashing itself exposed a language gap (F13): Kō has no bitwise operators
-and no wrapping arithmetic (all ops checked), so FNV/splitmix are
-inexpressible; the example uses a prime-modulus polynomial hash instead.
+Hashing initially exposed a language gap (F13): Kō had no bitwise
+operators and no wrapping arithmetic (all ops checked), so FNV/splitmix
+were inexpressible and a prime-modulus polynomial hash was used instead.
+Bitwise operators were then added to the language (see F13 resolution
+below) and the example now uses FNV-1a-fold/splitmix-style mixing with
+mask indexing, still reducing modulo a prime to stay in checked range
+(no wrapping multiply exists).
 
 ## Experiment 3: adversarial metaprogramming
 
@@ -121,13 +125,18 @@ metaprogramming is not an escape hatch from the safety guarantees.
   remain impossible. Explicit instantiation (Model B, DESIGN_DECISIONS
   D1) is the adopted route for construction-style generics and needs
   neither.
-- **F13 (missing primitive, open — language gap).** Kō has no bitwise
-  operators (`^ & | << >>`) and no wrapping arithmetic (all arithmetic
-  is checked). Hashing, checksums, bitboards, and compression are
-  fundamentally impaired: FNV/splitmix cannot be expressed; the hash
-  table uses a bounded prime-modulus polynomial hash instead. Adding
-  bitwise ops (and possibly wrapping variants) is a language decision
-  for the from-scratch rewrite to weigh.
+- **F13 (missing primitive, resolved for bitwise; wrapping still open).**
+  Kō had no bitwise operators and no wrapping arithmetic. Bitwise
+  operators (`& | ^ ~ << >>` + compounds) were added end-to-end (tokenizer,
+  parser precedence incl. capture-lookahead disambiguation, checker,
+  AST/IR interpreters, both native backends) with checked semantics:
+  integer-only operands, shift counts < bit width, results must fit the
+  LHS type, `>>` arithmetic-for-signed/logical-for-unsigned. A systematic
+  differential test (interpreter vs direct x86 over all int types × ops ×
+  signs + trap agreement) covers them and caught one real divergence
+  during development (x86 int→int casts wrapping negative→unsigned;
+  fixed). Still missing: wrapping arithmetic operators — hashing uses
+  prime-modulus reduction to stay in checked range.
 - **F10 (compiler bugs, fixed).** Match-tail IR lowering (previous
   experiment) and x86 signed add/sub range checks (this one). Both found
   by generated code exercising paths handwritten examples hadn't.

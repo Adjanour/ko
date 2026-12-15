@@ -9,7 +9,8 @@
 // procedures specialized for that pair. Two instantiations are generated
 // here (string->u64 and u64->string) to prove the mechanism is generic.
 //
-// The table is open-addressing with linear probing, power-of-two capacity,
+// The table is open-addressing with linear probing, power-of-two capacity
+// (mask indexing; see hash helpers below).
 // growth at 70% load (rehash). No deletion (no tombstones needed).
 //
 //   ko run examples/hashmap/main.ko
@@ -48,28 +49,24 @@ main :: () -> u64 {
 
 // --- runtime helpers used by the generated code ---------------------------
 
-// Kō has no bitwise operators or wrapping arithmetic (checked ops trap),
-// so hashing uses a prime-modulus polynomial that stays in range:
-// validator-free, demo-grade distribution (see EXPERIMENTS.md F13).
+// Hashes stay in checked u64 range by reducing modulo a prime each step
+// (Kō arithmetic is checked; there is no wrapping multiply). FNV-1a fold
+// for strings, splitmix-style finalizer (mod prime) for integers.
 hash_string :: (s: string) -> u64 {
-    h: u64 = 0;
+    h: u64 = 2166136261;
     for i in 0..s.len {
-        h = (h * 131 + u64(s[i]) + 7) % 1000000007;
+        h = ((h ^ u64(s[i])) * 131) % 1000000007;
     }
     return h;
 }
 
 hash_u64 :: (x: u64) -> u64 {
-    h: u64 = 0;
-    remaining := x;
-    if remaining == 0 {
-        return 7;
-    }
-    while remaining > 0 {
-        h = (h * 131 + remaining % 10 + 7) % 1000000007;
-        remaining /= 10;
-    }
-    return h;
+    z := x % 1000000007;
+    z ^= z >> 16;
+    z = (z * 1315423911) % 1000000007;
+    z ^= z >> 13;
+    z = (z * 2654435761) % 1000000007;
+    return z;
 }
 
 code_name :: (i: u64) -> string {
@@ -217,7 +214,7 @@ generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: stri
     h_write(&b, key_ty);
     h_write(&b, ") -> u64 { idx := ");
     h_write(&b, hash_fn);
-    h_write(&b, "(key) % m.cap; while m.used[idx] { if m.keys[idx] == key { return idx; } idx += 1; if idx == m.cap { idx = 0; } } return idx; }\n");
+    h_write(&b, "(key) & (m.cap - 1); while m.used[idx] { if m.keys[idx] == key { return idx; } idx = (idx + 1) & (m.cap - 1); } return idx; }\n");
     // get
     h_write(&b, prefix);
     h_write(&b, "_get :: (m: ");

@@ -530,6 +530,18 @@ const Activation = struct {
             },
             .logical_not => |operand| .{ .boolean = !value[operand].boolean },
             .negate => |operand| try numeric(.sub, instruction.ty, .{ .integer = 0 }, value[operand]),
+            .bit_not => |operand| blk: {
+                const operand_value = value[operand].integer;
+                const signed = switch (instruction.ty.integer) {
+                    .i8, .i16, .i32, .i64 => true,
+                    else => false,
+                };
+                const inverted = ~operand_value;
+                break :blk .{ .integer = if (signed)
+                    inverted
+                else
+                    inverted & ((@as(i128, 1) << interpreter.integerBits(instruction.ty)) - 1) };
+            },
             .equal => |operands| .{ .boolean = value[operands[0]].eql(value[operands[1]]) },
             .not_equal => |operands| .{ .boolean = !value[operands[0]].eql(value[operands[1]]) },
             .less_than => |operands| try numeric(.less_than, self.body.instructions[operands[0]].ty, value[operands[0]], value[operands[1]]),
@@ -541,6 +553,11 @@ const Activation = struct {
             .mul => |operands| try numeric(.mul, instruction.ty, value[operands[0]], value[operands[1]]),
             .div => |operands| try numeric(.div, instruction.ty, value[operands[0]], value[operands[1]]),
             .mod => |operands| try numeric(.mod, instruction.ty, value[operands[0]], value[operands[1]]),
+            .bit_and => |operands| try numeric(.bit_and, instruction.ty, value[operands[0]], value[operands[1]]),
+            .bit_or => |operands| try numeric(.bit_or, instruction.ty, value[operands[0]], value[operands[1]]),
+            .bit_xor => |operands| try numeric(.bit_xor, instruction.ty, value[operands[0]], value[operands[1]]),
+            .shift_left => |operands| try numeric(.shift_left, instruction.ty, value[operands[0]], value[operands[1]]),
+            .shift_right => |operands| try numeric(.shift_right, instruction.ty, value[operands[0]], value[operands[1]]),
             .call => |call_op| try self.executeCall(instruction, call_op),
         };
     }
@@ -651,7 +668,7 @@ fn lengthOf(base: Value) RunError!i128 {
     };
 }
 
-const BinaryOp = enum { add, sub, mul, div, mod, less_than, greater_than, less_or_equal, greater_or_equal };
+const BinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, less_than, greater_than, less_or_equal, greater_or_equal };
 
 fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunError!Value {
     if (ty == .float) {
@@ -662,7 +679,7 @@ fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunErro
             .less_or_equal => .{ .boolean = a.float <= b.float },
             .greater_or_equal => .{ .boolean = a.float >= b.float },
             .add, .sub, .mul, .div => .{ .float = floatBinary(operation, ty.float, a.float, b.float) },
-            .mod => unreachable,
+            .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => unreachable,
         };
     }
     if (ty != .integer) return error.InvalidIr;
@@ -688,6 +705,15 @@ fn numeric(operation: BinaryOp, ty: sema.ScalarType, a: Value, b: Value) RunErro
         .mod => blk: {
             if (left == std.math.minInt(i128) and right == -1) break :blk .{ 0, 0 };
             break :blk .{ @rem(left, right), 0 };
+        },
+        .bit_and => .{ left & right, 0 },
+        .bit_or => .{ left | right, 0 },
+        .bit_xor => .{ left ^ right, 0 },
+        .shift_left, .shift_right => blk: {
+            const bits = interpreter.integerBits(ty);
+            if (right < 0 or right >= bits) return error.IntegerOverflow;
+            const count: u7 = @intCast(right);
+            break :blk .{ if (operation == .shift_left) left << count else left >> count, 0 };
         },
         else => unreachable,
     };

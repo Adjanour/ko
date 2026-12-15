@@ -1138,7 +1138,7 @@ const Emitter = struct {
             }
         }
 
-        fn binaryNumeric(self: *FunctionEmitter, op: enum { add, sub, mul, div, mod, less, greater, less_eq, greater_eq }, ty: sema.ScalarType, a: ir.ValueId, b: ir.ValueId, result: ir.ValueId) EmitError!void {
+        fn binaryNumeric(self: *FunctionEmitter, op: enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right, less, greater, less_eq, greater_eq }, ty: sema.ScalarType, a: ir.ValueId, b: ir.ValueId, result: ir.ValueId) EmitError!void {
             const emitter = self.emitter;
             const av = try self.loadScalar(a);
             const bv = try self.loadScalar(b);
@@ -1165,7 +1165,7 @@ const Emitter = struct {
                             };
                             try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, llvm_ty, av, bv });
                         },
-                        .mod => return error.UnsupportedIrOperation,
+                        .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => return error.UnsupportedIrOperation,
                     }
                     try self.storeScalar(result, temp);
                 },
@@ -1208,6 +1208,39 @@ const Emitter = struct {
                             const temp = try self.freshTemp();
                             const opcode = if (isSigned(kind)) (if (op == .div) "sdiv" else "srem") else (if (op == .div) "udiv" else "urem");
                             try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, bv });
+                            try self.storeScalar(result, temp);
+                        },
+                        .bit_and, .bit_or, .bit_xor => {
+                            const temp = try self.freshTemp();
+                            const opcode = switch (op) {
+                                .bit_and => "and",
+                                .bit_or => "or",
+                                else => "xor",
+                            };
+                            try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, bv });
+                            try self.storeScalar(result, temp);
+                        },
+                        .shift_left, .shift_right => {
+                            // Convert the count to the LHS width (sext/zext
+                            // by its own signedness), then trap count >= bits
+                            // (also catches negative counts via uge).
+                            const count_ty = self.scalarTypeOf(b);
+                            const count_bits = try emitter.intBits(count_ty);
+                            var count_val = bv;
+                            if (count_bits != bits) {
+                                const widened = try self.freshTemp();
+                                try self.write("  {s} = {s} {s} {s} to {s}\n", .{ widened, if (isSigned(count_ty.integer)) "sext" else "zext", try emitter.intType(count_ty), bv, int_name });
+                                count_val = widened;
+                            }
+                            const too_big = try self.freshTemp();
+                            try self.write("  {s} = icmp uge {s} {s}, {d}\n", .{ too_big, int_name, count_val, bits });
+                            try self.trap(.overflow, too_big);
+                            const temp = try self.freshTemp();
+                            const opcode = switch (op) {
+                                .shift_left => "shl",
+                                else => if (isSigned(kind)) "ashr" else "lshr",
+                            };
+                            try self.write("  {s} = {s} {s} {s}, {s}\n", .{ temp, opcode, int_name, av, count_val });
                             try self.storeScalar(result, temp);
                         },
                         .add, .sub, .mul => {
@@ -1692,6 +1725,17 @@ const Emitter = struct {
                 .mul => |operands| try self.binaryNumeric(.mul, instruction.ty, operands[0], operands[1], id),
                 .div => |operands| try self.binaryNumeric(.div, instruction.ty, operands[0], operands[1], id),
                 .mod => |operands| try self.binaryNumeric(.mod, instruction.ty, operands[0], operands[1], id),
+                .bit_and => |operands| try self.binaryNumeric(.bit_and, instruction.ty, operands[0], operands[1], id),
+                .bit_or => |operands| try self.binaryNumeric(.bit_or, instruction.ty, operands[0], operands[1], id),
+                .bit_xor => |operands| try self.binaryNumeric(.bit_xor, instruction.ty, operands[0], operands[1], id),
+                .shift_left => |operands| try self.binaryNumeric(.shift_left, instruction.ty, operands[0], operands[1], id),
+                .shift_right => |operands| try self.binaryNumeric(.shift_right, instruction.ty, operands[0], operands[1], id),
+                .bit_not => |operand| {
+                    const loaded = try self.loadScalar(operand);
+                    const temp = try self.freshTemp();
+                    try self.write("  {s} = xor {s} {s}, -1\n", .{ temp, try emitter.llvmType(instruction.ty), loaded });
+                    try self.storeScalar(id, temp);
+                },
                 .record => |record| {
                     try self.memset(slot, try emitter.sizeOf(instruction.ty));
                     const descriptor = emitter.types.record(record.type_id) orelse return error.InvalidIr;

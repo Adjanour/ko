@@ -772,11 +772,15 @@ From lowest to highest:
 | Range | `..` | One per unparenthesized range expression |
 | Boolean OR | `\|\|` | Left |
 | Boolean AND | `&&` | Left |
+| Bitwise OR | `\|` | Left |
+| Bitwise XOR | `^` | Left |
+| Bitwise AND | `&` | Left |
 | Equality | `== !=` | Left |
 | Comparison | `< > <= >=` | Left |
+| Shift | `<< >>` | Left |
 | Addition | `+ -` | Left |
 | Multiplication | `* / %` | Left |
-| Unary | `! - try` | Right |
+| Unary | `! - ~ try` | Right |
 | Postfix | `.x`, `(...)`, `[...]` | Left |
 
 Examples:
@@ -984,6 +988,14 @@ Wrapping arithmetic, if exposed in v0, must use explicit operators or explicit b
 Silent C-style overflow is not part of the language contract.
 
 The exact spelling of explicit wrapping arithmetic may remain outside the initial frontend milestone until the first arithmetic semantic pass requires it.
+
+Bitwise operators (`& | ^ ~ << >>`, plus compound assignments
+`&= |= ^= <<= >>=`) are integer-only and checked like other arithmetic:
+shift counts must be non-negative and below the LHS bit width, shift
+results must fit the LHS type, and `>>` is arithmetic for signed types
+and logical for unsigned types. There are no wrapping arithmetic
+operators yet; hashing stays in range by reducing modulo a prime (see
+`examples/hashmap/main.ko`).
 
 ---
 

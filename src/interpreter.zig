@@ -864,6 +864,11 @@ const Frame = struct {
                         .minus_equal => .sub,
                         .asterisk_equal => .mul,
                         .slash_equal => .div,
+                        .ampersand_equal => .bit_and,
+                        .pipe_equal => .bit_or,
+                        .caret_equal => .bit_xor,
+                        .shift_left_equal => .shift_left,
+                        .shift_right_equal => .shift_right,
                         else => unreachable,
                     };
                     break :blk try arithmetic(operation, program.checked.typeOf(left).?, old, rhs);
@@ -1036,6 +1041,23 @@ const Frame = struct {
                 if (value == .float) return .{ .float = -value.float };
                 return arithmetic(.sub, program.checked.typeOf(node).?, .{ .integer = 0 }, value);
             },
+            .bit_not => {
+                const value = try self.eval(program.forest.child(node));
+                const ty = program.checked.typeOf(node).?;
+                const bits = integerBits(ty);
+                const inverted = ~value.integer;
+                // Unsigned values are canonical non-negative i128: mask
+                // back into the type width (~0u8 == 255, not -1).
+                const signed = switch (ty.integer) {
+                    .i8, .i16, .i32, .i64 => true,
+                    else => false,
+                };
+                const masked = if (signed)
+                    inverted
+                else
+                    inverted & ((@as(i128, 1) << bits) - 1);
+                return .{ .integer = masked };
+            },
             .logical_and, .logical_or => {
                 const pair = program.forest.pair(node);
                 const left = (try self.eval(pair[0])).boolean;
@@ -1050,7 +1072,7 @@ const Frame = struct {
                 const same = left.eql(right);
                 return .{ .boolean = if (tag == .equal) same else !same };
             },
-            .add, .sub, .mul, .div, .mod, .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
                 const left_node, const right_node = program.forest.pair(node);
                 const left = try self.eval(left_node);
                 const right = try self.eval(right_node);
@@ -1292,6 +1314,15 @@ fn arithmetic(tag: Ast.Node.Tag, ty: sema.ScalarType, a: Value, b: Value) RunErr
         .mul => @mulWithOverflow(left, right),
         .div => .{ @divTrunc(left, right), 0 },
         .mod => .{ @rem(left, right), 0 },
+        .bit_and => .{ left & right, 0 },
+        .bit_or => .{ left | right, 0 },
+        .bit_xor => .{ left ^ right, 0 },
+        .shift_left, .shift_right => blk: {
+            const bits = integerBits(ty);
+            if (right < 0 or right >= bits) return error.IntegerOverflow;
+            const count: u7 = @intCast(right);
+            break :blk .{ if (tag == .shift_left) left << count else left >> count, 0 };
+        },
         .less_than => return .{ .boolean = left < right },
         .less_or_equal => return .{ .boolean = left <= right },
         .greater_than => return .{ .boolean = left > right },
@@ -1300,6 +1331,16 @@ fn arithmetic(tag: Ast.Node.Tag, ty: sema.ScalarType, a: Value, b: Value) RunErr
     };
     if (raw[1] != 0 or !sema.integerFits(ty.integer, raw[0])) return error.IntegerOverflow;
     return .{ .integer = raw[0] };
+}
+
+/// Bit width of an integer ScalarType (for shift-count validation).
+pub fn integerBits(ty: sema.ScalarType) u7 {
+    return switch (ty.integer) {
+        .i8, .u8 => 8,
+        .i16, .u16 => 16,
+        .i32, .u32 => 32,
+        .i64, .u64 => 64,
+    };
 }
 
 fn floatArithmetic(comptime T: type, tag: Ast.Node.Tag, left: T, right: T) T {

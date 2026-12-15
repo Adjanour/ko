@@ -769,12 +769,17 @@ pub const Parser = struct {
         return switch (tag) {
             .pipe_pipe => .{ .tag = .logical_or, .precedence = 10 },
             .ampersand_ampersand => .{ .tag = .logical_and, .precedence = 20 },
+            .pipe => .{ .tag = .bit_or, .precedence = 25 },
+            .caret => .{ .tag = .bit_xor, .precedence = 26 },
+            .ampersand => .{ .tag = .bit_and, .precedence = 27 },
             .equal_equal => .{ .tag = .equal, .precedence = 30 },
             .bang_equal => .{ .tag = .not_equal, .precedence = 30 },
             .angle_bracket_left => .{ .tag = .less_than, .precedence = 40 },
             .angle_bracket_right => .{ .tag = .greater_than, .precedence = 40 },
             .angle_bracket_left_equal => .{ .tag = .less_or_equal, .precedence = 40 },
             .angle_bracket_right_equal => .{ .tag = .greater_or_equal, .precedence = 40 },
+            .shift_left => .{ .tag = .shift_left, .precedence = 45 },
+            .shift_right => .{ .tag = .shift_right, .precedence = 45 },
             .plus => .{ .tag = .add, .precedence = 50 },
             .minus => .{ .tag = .sub, .precedence = 50 },
             .asterisk => .{ .tag = .mul, .precedence = 60 },
@@ -789,6 +794,13 @@ pub const Parser = struct {
         var left = try self.parseUnaryExpression(allow_struct_literal);
         while (binaryOperator(self.peek())) |binary_operator| {
             if (binary_operator.precedence < min_precedence) break;
+            // `|` starts a capture (`if x |v| { ... }`), not bit-or, when
+            // followed by `identifier | {`. A bit-or chain like `a | b | c`
+            // has an identifier after the second pipe, not a brace.
+            if (self.peek() == .pipe and
+                self.peekAt(self.token_cursor + 1) == .identifier and
+                self.peekAt(self.token_cursor + 2) == .pipe and
+                self.peekAt(self.token_cursor + 3) == .l_brace) break;
             const operator = self.advance();
             const right = try self.parseBinaryExpression(allow_struct_literal, binary_operator.precedence + 1);
             left = try self.addNodeWithSpanStart(binary_operator.tag, operator, .{ .node_and_node = .{ left, right } }, self.nodeSpan(left).start);
@@ -802,6 +814,7 @@ pub const Parser = struct {
         const tag: Node.Tag = switch (self.peek()) {
             .bang => .logical_not,
             .minus => .negate,
+            .tilde => .bit_not,
             .ampersand => .address_of,
             .keyword_try => .try_expr,
             else => return self.parsePostfixExpression(allow_struct_literal),
@@ -1102,7 +1115,7 @@ fn isPostfixNode(tag: Node.Tag) bool {
 
 fn isAssignmentTag(tag: tokenizer.Token.Tag) bool {
     return switch (tag) {
-        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal => true,
+        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .ampersand_equal, .pipe_equal, .caret_equal, .shift_left_equal, .shift_right_equal => true,
         else => false,
     };
 }

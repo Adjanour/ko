@@ -52,6 +52,8 @@ pub const Token = struct {
         pipe_pipe, // ||
         ampersand, // &
         ampersand_ampersand, // &&
+        caret, // ^
+        tilde, // ~
 
         equal, // =
         equal_equal, // ==
@@ -67,11 +69,18 @@ pub const Token = struct {
         angle_bracket_right, // >
         angle_bracket_left_equal, // <=
         angle_bracket_right_equal, // >=
+        shift_left, // <<
+        shift_right, // >>
 
         plus_equal, // +=
         minus_equal, // -=
         asterisk_equal, // *=
         slash_equal, // /=
+        ampersand_equal, // &=
+        pipe_equal, // |=
+        caret_equal, // ^=
+        shift_left_equal, // <<=
+        shift_right_equal, // >>=
         minus_angle_bracket_right, // ->
 
         pipe_angle_bracket_right, // |>
@@ -162,6 +171,7 @@ pub const Tokenizer = struct {
         bang,
         ampersand,
         pipe,
+        caret,
         minus,
         plus,
         asterisk,
@@ -262,6 +272,11 @@ pub const Tokenizer = struct {
                 '!' => continue :state .bang,
                 '&' => continue :state .ampersand,
                 '|' => continue :state .pipe,
+                '^' => continue :state .caret,
+                '~' => {
+                    token.tag = .tilde;
+                    self.byte_offset += 1;
+                },
                 '-' => continue :state .minus,
                 '+' => continue :state .plus,
                 '*' => continue :state .asterisk,
@@ -508,7 +523,22 @@ pub const Tokenizer = struct {
                         token.tag = .ampersand_ampersand;
                         self.byte_offset += 1;
                     },
+                    '=' => {
+                        token.tag = .ampersand_equal;
+                        self.byte_offset += 1;
+                    },
                     else => token.tag = .ampersand,
+                }
+            },
+
+            .caret => {
+                self.byte_offset += 1;
+                switch (self.source[self.byte_offset]) {
+                    '=' => {
+                        token.tag = .caret_equal;
+                        self.byte_offset += 1;
+                    },
+                    else => token.tag = .caret,
                 }
             },
 
@@ -521,6 +551,10 @@ pub const Tokenizer = struct {
                     },
                     '>' => {
                         token.tag = .pipe_angle_bracket_right;
+                        self.byte_offset += 1;
+                    },
+                    '=' => {
+                        token.tag = .pipe_equal;
                         self.byte_offset += 1;
                     },
                     else => token.tag = .pipe,
@@ -617,6 +651,15 @@ pub const Tokenizer = struct {
                         token.tag = .angle_bracket_left_equal;
                         self.byte_offset += 1;
                     },
+                    '<' => {
+                        self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .shift_left_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .shift_left;
+                        }
+                    },
                     else => token.tag = .angle_bracket_left,
                 }
             },
@@ -627,6 +670,15 @@ pub const Tokenizer = struct {
                     '=' => {
                         token.tag = .angle_bracket_right_equal;
                         self.byte_offset += 1;
+                    },
+                    '>' => {
+                        self.byte_offset += 1;
+                        if (self.source[self.byte_offset] == '=') {
+                            token.tag = .shift_right_equal;
+                            self.byte_offset += 1;
+                        } else {
+                            token.tag = .shift_right;
+                        }
                     },
                     else => token.tag = .angle_bracket_right,
                 }
@@ -869,6 +921,15 @@ test "tokenizer: Kō operators have exact spans" {
         .{ .source = "<=", .expected = &.{.{ .tag = .angle_bracket_left_equal, .start = 0, .end = 2 }} },
         .{ .source = ">", .expected = &.{.{ .tag = .angle_bracket_right, .start = 0, .end = 1 }} },
         .{ .source = ">=", .expected = &.{.{ .tag = .angle_bracket_right_equal, .start = 0, .end = 2 }} },
+        .{ .source = "^", .expected = &.{.{ .tag = .caret, .start = 0, .end = 1 }} },
+        .{ .source = "^=", .expected = &.{.{ .tag = .caret_equal, .start = 0, .end = 2 }} },
+        .{ .source = "~", .expected = &.{.{ .tag = .tilde, .start = 0, .end = 1 }} },
+        .{ .source = "&=", .expected = &.{.{ .tag = .ampersand_equal, .start = 0, .end = 2 }} },
+        .{ .source = "|=", .expected = &.{.{ .tag = .pipe_equal, .start = 0, .end = 2 }} },
+        .{ .source = "<<", .expected = &.{.{ .tag = .shift_left, .start = 0, .end = 2 }} },
+        .{ .source = ">>", .expected = &.{.{ .tag = .shift_right, .start = 0, .end = 2 }} },
+        .{ .source = "<<=", .expected = &.{.{ .tag = .shift_left_equal, .start = 0, .end = 3 }} },
+        .{ .source = ">>=", .expected = &.{.{ .tag = .shift_right_equal, .start = 0, .end = 3 }} },
     };
 
     for (cases) |case| {

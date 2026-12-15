@@ -391,7 +391,7 @@ const Resolver = struct {
             },
             .enum_literal => {},
             .return_stmt => if (data == .node) return self.resolveExpr(self.forest.child(node)),
-            .grouped_expr, .negate, .address_of, .dereference, .logical_not, .try_expr, .expr_stmt, .defer_stmt, .block_tail => return self.resolveExpr(self.forest.child(node)),
+            .grouped_expr, .negate, .bit_not, .address_of, .dereference, .logical_not, .try_expr, .expr_stmt, .defer_stmt, .block_tail => return self.resolveExpr(self.forest.child(node)),
             .block => return self.resolveBlock(node, null),
             .comptime_expr, .comptime_stmt => {
                 const operand = self.forest.child(node);
@@ -422,7 +422,7 @@ const Resolver = struct {
                 return self.resolveStatements(parts[2]);
             },
             .break_stmt, .continue_stmt => {},
-            .add, .sub, .mul, .div, .mod, .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_and, .logical_or, .recover, .assignment, .range, .index => {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_and, .logical_or, .recover, .assignment, .range, .index => {
                 const pair = self.forest.pair(node);
                 if (try self.resolveExpr(pair[0])) |diagnostic| return diagnostic;
                 return self.resolveExpr(pair[1]);
@@ -1829,6 +1829,12 @@ const ScalarChecker = struct {
                     const operator = self.forest.mainToken(statement);
                     if (self.forest.tokenTag(operator) != .equal and ty != .integer and ty != .float)
                         return self.fail(left, .expected_numeric);
+                    switch (self.forest.tokenTag(operator)) {
+                        .ampersand_equal, .pipe_equal, .caret_equal, .shift_left_equal, .shift_right_equal => {
+                            if (ty != .integer) return self.fail(left, .expected_numeric);
+                        },
+                        else => {},
+                    }
                     _ = try self.checkExpr(right, ty);
                     // Storing a derived reference into a field, element, or pointee
                     // escapes the activation; storing it in a plain local rebinds taint.
@@ -2270,14 +2276,15 @@ const ScalarChecker = struct {
                 .string_literal => .string,
                 else => null,
             },
-            .grouped_expr, .negate => self.concreteType(self.forest.child(node)),
+            .grouped_expr, .negate, .bit_not => self.concreteType(self.forest.child(node)),
             .dereference => blk: {
                 const base = (try self.concreteType(self.forest.child(node))) orelse break :blk null;
                 if (base != .pointer) break :blk null;
                 const pointer = self.record_types.pointer(@backingInt(base.pointer)).?;
                 break :blk fieldType(self.record_types, pointer.pointee);
             },
-            .add, .sub, .mul, .div, .mod => (try self.concreteType(self.forest.pair(node)[0])) orelse try self.concreteType(self.forest.pair(node)[1]),
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => (try self.concreteType(self.forest.pair(node)[0])) orelse try self.concreteType(self.forest.pair(node)[1]),
+            .shift_left, .shift_right => try self.concreteType(self.forest.pair(node)[0]),
             .equal, .not_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .logical_not, .logical_and, .logical_or => .boolean,
             .try_expr => if (try self.concreteType(self.forest.child(node))) |ty| ty.success() else null,
             .recover => if (try self.concreteType(self.forest.pair(node)[0])) |ty| ty.success() else null,
@@ -2750,6 +2757,28 @@ const ScalarChecker = struct {
                 if (overflow != 0) return self.fail(node, .constant_overflow);
                 return value;
             },
+            .bit_not => {
+                const operand = try self.untypedInteger(self.forest.child(node)) orelse return null;
+                return ~operand;
+            },
+            .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
+                const left = try self.untypedInteger(self.forest.pair(node)[0]) orelse return null;
+                const right = try self.untypedInteger(self.forest.pair(node)[1]) orelse return null;
+                return switch (tag) {
+                    .bit_and => left & right,
+                    .bit_or => left | right,
+                    .bit_xor => left ^ right,
+                    .shift_left => blk: {
+                        if (right < 0 or right >= 127) return null;
+                        break :blk left << @as(u7, @intCast(right));
+                    },
+                    .shift_right => blk: {
+                        if (right < 0 or right >= 127) return null;
+                        break :blk left >> @as(u7, @intCast(right));
+                    },
+                    else => unreachable,
+                };
+            },
             .add, .sub, .mul => {
                 const left = try self.untypedInteger(self.forest.pair(node)[0]) orelse return null;
                 const right = try self.untypedInteger(self.forest.pair(node)[1]) orelse return null;
@@ -3030,6 +3059,26 @@ const ScalarChecker = struct {
                 const operand = try self.checkExpr(self.forest.child(node), expected);
                 if (operand != .integer and operand != .float) return self.fail(node, .expected_numeric);
                 break :blk operand;
+            },
+            .bit_not => blk: {
+                const operand = try self.checkExpr(self.forest.child(node), expected);
+                if (operand != .integer) return self.fail(node, .expected_numeric);
+                break :blk operand;
+            },
+            .bit_and, .bit_or, .bit_xor => blk: {
+                const operand_type = (try self.concreteType(node)) orelse expected orelse default_integer;
+                if (operand_type != .integer) return self.fail(node, .expected_numeric);
+                _ = try self.checkExpr(self.forest.pair(node)[0], operand_type);
+                _ = try self.checkExpr(self.forest.pair(node)[1], operand_type);
+                break :blk operand_type;
+            },
+            .shift_left, .shift_right => blk: {
+                const operand_type = (try self.concreteType(node)) orelse expected orelse default_integer;
+                if (operand_type != .integer) return self.fail(node, .expected_numeric);
+                _ = try self.checkExpr(self.forest.pair(node)[0], operand_type);
+                const count_type = try self.checkExpr(self.forest.pair(node)[1], null);
+                if (count_type != .integer) return self.fail(self.forest.pair(node)[1], .expected_numeric);
+                break :blk operand_type;
             },
             .literal => blk: {
                 const token = self.forest.mainToken(node);

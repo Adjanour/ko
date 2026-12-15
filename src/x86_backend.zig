@@ -1362,6 +1362,45 @@ const FuncGen = struct {
                 try self.checkRange128(info);
                 try self.storeRax(id);
             },
+            .bit_and, .bit_or, .bit_xor => |operands| {
+                const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
+                try self.loadValue(.rax, operands[0]);
+                try self.loadValue(.rcx, operands[1]);
+                try self.regReg(switch (instruction.operation) {
+                    .bit_and => 0x21,
+                    .bit_or => 0x09,
+                    .bit_xor => 0x31,
+                    else => unreachable,
+                }, .rax, .rcx);
+                try self.checkRange64(info);
+                try self.extendReg(.rax, instruction.ty);
+                try self.storeRax(id);
+            },
+            .shift_left, .shift_right => |operands| {
+                const info = integerInfo(instruction.ty) orelse return error.UnsupportedIrOperation;
+                try self.loadValue(.rax, operands[0]);
+                try self.loadValue(.rcx, operands[1]);
+                // Shift counts are checked (< bit width); hardware masks.
+                try self.movRegImm(.rdx, info.bits);
+                try self.cmpReg(.rcx, .rdx);
+                try self.trapCond(0x3, .overflow); // jae count >= bits
+                const opcode: u8 = switch (instruction.operation) {
+                    .shift_left => 0xe0, // shl rax, cl (D3 /4)
+                    .shift_right => if (info.signed) @as(u8, 0xf8) else 0xe8, // sar /7, shr /5
+                    else => unreachable,
+                };
+                try self.bs(&.{ 0x48, 0xd3, opcode });
+                try self.checkRange64(info);
+                try self.extendReg(.rax, instruction.ty);
+                try self.storeRax(id);
+            },
+            .bit_not => |operand| {
+                try self.loadValue(.rax, operand);
+                try self.rex(true, .rax, .rax);
+                try self.bs(&.{ 0xf7, 0xd0 }); // not rax
+                try self.extendReg(.rax, instruction.ty);
+                try self.storeRax(id);
+            },
             .logical_not => |operand| {
                 try self.loadValue(.rax, operand);
                 try self.testReg(.rax);
@@ -4980,7 +5019,7 @@ test "native reflection validates kinds and indices" {
     try std.testing.expectEqualStrings("invalid host call", outcome2.stderr);
 }
 
-const ArithOp = enum { add, sub, mul, div, mod };
+const ArithOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shift_left, shift_right };
 
 fn evalArithOp(a: i128, b: i128, op: ArithOp) i128 {
     return switch (op) {
@@ -4989,17 +5028,33 @@ fn evalArithOp(a: i128, b: i128, op: ArithOp) i128 {
         .mul => a * b,
         .div => @divTrunc(a, b),
         .mod => @rem(a, b),
+        .bit_and => a & b,
+        .bit_or => a | b,
+        .bit_xor => a ^ b,
+        .shift_left => a << @as(u7, @intCast(b)),
+        .shift_right => a >> @as(u7, @intCast(b)),
     };
 }
 
-fn arithOpChar(op: ArithOp) u8 {
+fn arithOpText(op: ArithOp) []const u8 {
     return switch (op) {
-        .add => '+',
-        .sub => '-',
-        .mul => '*',
-        .div => '/',
-        .mod => '%',
+        .add => "+",
+        .sub => "-",
+        .mul => "*",
+        .div => "/",
+        .mod => "%",
+        .bit_and => "&",
+        .bit_or => "|",
+        .bit_xor => "^",
+        .shift_left => "<<",
+        .shift_right => ">>",
     };
+}
+
+fn arithFits(ty: []const u8, value: i128) bool {
+    const lo_hi = struct { lo: i128, hi: i128 };
+    const range = if (std.mem.eql(u8, ty, "i8")) lo_hi{ .lo = -128, .hi = 127 } else if (std.mem.eql(u8, ty, "i16")) lo_hi{ .lo = -32768, .hi = 32767 } else if (std.mem.eql(u8, ty, "i32")) lo_hi{ .lo = -2147483648, .hi = 2147483647 } else if (std.mem.eql(u8, ty, "i64")) lo_hi{ .lo = -9223372036854775808, .hi = 9223372036854775807 } else if (std.mem.eql(u8, ty, "u8")) lo_hi{ .lo = 0, .hi = 255 } else if (std.mem.eql(u8, ty, "u16")) lo_hi{ .lo = 0, .hi = 65535 } else if (std.mem.eql(u8, ty, "u32")) lo_hi{ .lo = 0, .hi = 4294967295 } else lo_hi{ .lo = 0, .hi = 18446744073709551615 };
+    return value >= range.lo and value <= range.hi;
 }
 
 test "differential arithmetic agrees across interpreter and direct backend" {
@@ -5008,11 +5063,11 @@ test "differential arithmetic agrees across interpreter and direct backend" {
     const signed_types = [_][]const u8{ "i8", "i16", "i32", "i64" };
     const unsigned_types = [_][]const u8{ "u8", "u16", "u32", "u64" };
     const pairs = [_][2]i64{ .{ 7, 3 }, .{ -7, 3 }, .{ -7, -3 }, .{ 7, -3 } };
-    const ops = [_]Op{ .add, .sub, .mul, .div, .mod };
+    const ops = [_]Op{ .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor };
     for (signed_types) |ty| {
         for (pairs) |pair| {
             for (ops) |op| {
-                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(i64(a {c} b) + 1000); }}", .{ ty, pair[0], ty, pair[1], arithOpChar(op) }, 0);
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(i64(a {s} b) + 1000); }}", .{ ty, pair[0], ty, pair[1], arithOpText(op) }, 0);
                 defer allocator.free(source);
                 const result: i128 = evalArithOp(pair[0], pair[1], op) + 1000;
                 const expected_u64 = @as(u64, @intCast(result));
@@ -5036,7 +5091,7 @@ test "differential arithmetic agrees across interpreter and direct backend" {
         for (upairs) |pair| {
             for (ops) |op| {
                 if (op == .sub and pair[0] < pair[1]) continue;
-                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {c} b); }}", .{ ty, pair[0], ty, pair[1], arithOpChar(op) }, 0);
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {s} b); }}", .{ ty, pair[0], ty, pair[1], arithOpText(op) }, 0);
                 defer allocator.free(source);
                 const result: i128 = evalArithOp(pair[0], pair[1], op);
                 var program = try interpreter.Program.init(allocator, source);
@@ -5054,6 +5109,93 @@ test "differential arithmetic agrees across interpreter and direct backend" {
             }
         }
     }
+    // Shifts and bit-not, with per-type fit filtering (overflow results
+    // are covered by the trap cases below instead).
+    const shift_ops = [_]Op{ .shift_left, .shift_right };
+    const signed_shift_pairs = [_][2]i64{ .{ 7, 1 }, .{ -7, 1 }, .{ 7, 2 }, .{ -8, 2 }, .{ -8, 1 } };
+    for (signed_types) |ty| {
+        for (signed_shift_pairs) |pair| {
+            for (shift_ops) |op| {
+                const raw_result: i128 = evalArithOp(pair[0], pair[1], op);
+                if (!arithFits(ty, raw_result)) continue;
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(i64(a {s} b) + 1000); }}", .{ ty, pair[0], ty, pair[1], arithOpText(op) }, 0);
+                defer allocator.free(source);
+                const result: i128 = raw_result + 1000;
+                var program = try interpreter.Program.init(allocator, source);
+                defer program.deinit();
+                try std.testing.expectEqual(interpreter.Value{ .integer = result }, try program.run("main", &.{}, null));
+                const object = try emitSourceObject(allocator, source);
+                defer allocator.free(object);
+                const outcome = try linkAndRun(allocator, object, null);
+                defer allocator.free(outcome.stdout);
+                defer allocator.free(outcome.stderr);
+                try std.testing.expect(outcome.exited_cleanly);
+                const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{@as(u64, @intCast(result))});
+                defer allocator.free(expected_text);
+                try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+            }
+        }
+        // bit_not per signed type (result always fits its own type).
+        {
+            const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = 12; return u64(i64(~a) + 1000); }}", .{ty}, 0);
+            defer allocator.free(source);
+            var program = try interpreter.Program.init(allocator, source);
+            defer program.deinit();
+            try std.testing.expectEqual(interpreter.Value{ .integer = 987 }, try program.run("main", &.{}, null));
+            const object = try emitSourceObject(allocator, source);
+            defer allocator.free(object);
+            const outcome = try linkAndRun(allocator, object, null);
+            defer allocator.free(outcome.stdout);
+            defer allocator.free(outcome.stderr);
+            try std.testing.expect(outcome.exited_cleanly);
+            try std.testing.expectEqualStrings("987\n", outcome.stdout);
+        }
+    }
+    const unsigned_shift_pairs = [_][2]u64{ .{ 7, 1 }, .{ 100, 2 }, .{ 1, 3 }, .{ 255, 1 } };
+    for (unsigned_types) |ty| {
+        for (unsigned_shift_pairs) |pair| {
+            for (shift_ops) |op| {
+                const raw_result: i128 = evalArithOp(pair[0], pair[1], op);
+                if (!arithFits(ty, raw_result)) continue;
+                const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = {d}; b: {s} = {d}; return u64(a {s} b); }}", .{ ty, pair[0], ty, pair[1], arithOpText(op) }, 0);
+                defer allocator.free(source);
+                var program = try interpreter.Program.init(allocator, source);
+                defer program.deinit();
+                try std.testing.expectEqual(interpreter.Value{ .integer = raw_result }, try program.run("main", &.{}, null));
+                const object = try emitSourceObject(allocator, source);
+                defer allocator.free(object);
+                const outcome = try linkAndRun(allocator, object, null);
+                defer allocator.free(outcome.stdout);
+                defer allocator.free(outcome.stderr);
+                try std.testing.expect(outcome.exited_cleanly);
+                const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{@as(u64, @intCast(raw_result))});
+                defer allocator.free(expected_text);
+                try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+            }
+        }
+        {
+            const source = try std.fmt.allocPrintSentinel(allocator, "main :: () -> u64 {{ a: {s} = 12; return u64(~a); }}", .{ty}, 0);
+            defer allocator.free(source);
+            const raw_result: i128 = blk: {
+                const bits: u7 = if (std.mem.eql(u8, ty, "u8")) 8 else if (std.mem.eql(u8, ty, "u16")) 16 else if (std.mem.eql(u8, ty, "u32")) 32 else 64;
+                break :blk (~@as(i128, 12)) & ((@as(i128, 1) << bits) - 1);
+            };
+            var program = try interpreter.Program.init(allocator, source);
+            defer program.deinit();
+            try std.testing.expectEqual(interpreter.Value{ .integer = raw_result }, try program.run("main", &.{}, null));
+            const object = try emitSourceObject(allocator, source);
+            defer allocator.free(object);
+            const outcome = try linkAndRun(allocator, object, null);
+            defer allocator.free(outcome.stdout);
+            defer allocator.free(outcome.stderr);
+            try std.testing.expect(outcome.exited_cleanly);
+            const expected_text = try std.fmt.allocPrint(allocator, "{d}\n", .{@as(u64, @intCast(raw_result))});
+            defer allocator.free(expected_text);
+            try std.testing.expectEqualStrings(expected_text, outcome.stdout);
+        }
+    }
+    // Float operands to bitwise/shift ops are rejected by the checker.
+    try std.testing.expectError(error.SemanticError, interpreter.Program.init(allocator, "main :: () -> u64 { x: f64 = 1.5; return u64(x & 1.0); }"));
     // Trap agreement: both engines must fail on boundary violations.
     const traps = [_]struct { source: []const u8, stderr: []const u8 }{
         .{ .source = "main :: () -> u64 { a: i64 = 9223372036854775807; return u64(a + 1); }", .stderr = "overflow" },
@@ -5063,6 +5205,10 @@ test "differential arithmetic agrees across interpreter and direct backend" {
         .{ .source = "main :: () -> u64 { a: i64 = -9223372036854775807 - 1; b: i64 = -1; return u64(a / b); }", .stderr = "overflow" },
         .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a / 0); }", .stderr = "division by zero" },
         .{ .source = "main :: () -> u64 { a: i64 = 42; return u64(a % 0); }", .stderr = "division by zero" },
+        .{ .source = "main :: () -> u64 { a: u64 = 1; b: u64 = 64; return a << b; }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i8 = 1; b: i8 = 8; return u64(a << b); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i64 = 8; b: i64 = -1; return u64(a >> b); }", .stderr = "overflow" },
+        .{ .source = "main :: () -> u64 { a: i8 = 100; b: i8 = 2; return u64(a << b); }", .stderr = "overflow" },
     };
     for (traps) |trap| {
         const source_z = try allocator.dupeSentinel(u8, trap.source, 0);

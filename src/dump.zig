@@ -183,11 +183,11 @@ fn writeOperation(writer: *std.Io.Writer, body: ir.Procedure, op: ir.Instruction
             }
             try writer.writeByte(')');
         },
-        .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod => |values| try writer.print(
+        .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => |values| try writer.print(
             "{s} v{d}, v{d}",
             .{ @tagName(op), values[0], values[1] },
         ),
-        .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate => |value| try writer.print("{s} v{d}", .{ @tagName(op), value }),
+        .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate, .bit_not => |value| try writer.print("{s} v{d}", .{ @tagName(op), value }),
     }
 }
 

@@ -82,6 +82,7 @@ pub const Instruction = struct {
         array_update: IndexedUpdate,
         logical_not: ValueId,
         negate: ValueId,
+        bit_not: ValueId,
         equal: [2]ValueId,
         not_equal: [2]ValueId,
         less_than: [2]ValueId,
@@ -93,6 +94,11 @@ pub const Instruction = struct {
         mul: [2]ValueId,
         div: [2]ValueId,
         mod: [2]ValueId,
+        bit_and: [2]ValueId,
+        bit_or: [2]ValueId,
+        bit_xor: [2]ValueId,
+        shift_left: [2]ValueId,
+        shift_right: [2]ValueId,
         /// Resolved declaration in the checked program, by file-local identity.
         /// Arguments index Procedure.operands.
         call: struct { declaration: Ast.NodeId, arguments: Range },
@@ -374,7 +380,7 @@ pub const Procedure = struct {
                         } else if ((base_type != .slice and base_type != .many_pointer) or
                             !std.meta.eql(instruction.ty, self.instructions[store.value].ty)) return error.InvalidIr;
                     },
-                    .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate, .optional_type, .trim, .lowercase, .bytes_to_string => |value| {
+                    .failure, .present, .success, .try_value, .is_failure, .is_present, .unwrap_success, .unwrap_optional, .numeric_cast, .logical_not, .negate, .bit_not, .optional_type, .trim, .lowercase, .bytes_to_string => |value| {
                         if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                     },
                     .layout_size => |op| {
@@ -388,7 +394,7 @@ pub const Procedure = struct {
                             if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                         }
                     },
-                    .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod => |values| {
+                    .equal, .not_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => |values| {
                         for (values) |value| if (!self.validValue(owners, dominators, block_id, value, index)) return error.InvalidIr;
                     },
                     .call => |call| {
@@ -1245,6 +1251,11 @@ const Builder = struct {
             .minus_equal => .{ .sub = .{ previous, replacement } },
             .asterisk_equal => .{ .mul = .{ previous, replacement } },
             .slash_equal => .{ .div = .{ previous, replacement } },
+            .ampersand_equal => .{ .bit_and = .{ previous, replacement } },
+            .pipe_equal => .{ .bit_or = .{ previous, replacement } },
+            .caret_equal => .{ .bit_xor = .{ previous, replacement } },
+            .shift_left_equal => .{ .shift_left = .{ previous, replacement } },
+            .shift_right_equal => .{ .shift_right = .{ previous, replacement } },
             else => return error.UnsupportedIrOperation,
         }) else replacement;
         if (element) |access| {
@@ -1493,11 +1504,12 @@ const Builder = struct {
             },
             .dereference => self.emit(node, .{ .dereference = try self.expression(ast.child(node)) }),
             .logical_and, .logical_or => self.lowerShortCircuit(node, tag == .logical_and),
-            .logical_not, .negate => blk: {
+            .logical_not, .negate, .bit_not => blk: {
                 const operand = try self.expression(ast.child(node));
                 break :blk self.emit(node, switch (tag) {
                     .logical_not => .{ .logical_not = operand },
                     .negate => .{ .negate = operand },
+                    .bit_not => .{ .bit_not = operand },
                     else => unreachable,
                 });
             },
@@ -1514,7 +1526,7 @@ const Builder = struct {
                     else => unreachable,
                 });
             },
-            .add, .sub, .mul, .div, .mod => blk: {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => blk: {
                 const left_value = try self.expression(ast.pair(node)[0]);
                 const right_value = try self.expression(ast.pair(node)[1]);
                 break :blk try self.emit(node, switch (tag) {
@@ -1523,6 +1535,11 @@ const Builder = struct {
                     .mul => .{ .mul = .{ left_value, right_value } },
                     .div => .{ .div = .{ left_value, right_value } },
                     .mod => .{ .mod = .{ left_value, right_value } },
+                    .bit_and => .{ .bit_and = .{ left_value, right_value } },
+                    .bit_or => .{ .bit_or = .{ left_value, right_value } },
+                    .bit_xor => .{ .bit_xor = .{ left_value, right_value } },
+                    .shift_left => .{ .shift_left = .{ left_value, right_value } },
+                    .shift_right => .{ .shift_right = .{ left_value, right_value } },
                     else => unreachable,
                 });
             },
