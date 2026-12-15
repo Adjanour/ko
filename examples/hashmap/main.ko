@@ -1,64 +1,107 @@
-// Generic hash table by explicit instantiation (docs/EXPERIMENTS.md,
-// Experiment 2; docs/DESIGN_DECISIONS.md D1 Model B).
+// A generic hash map by explicit instantiation (Model B — see
+// docs/DESIGN_DECISIONS.md D1 and docs/EXPERIMENTS.md Experiment 2).
 //
-// HashMapOf(K, V) is a computed record built with slice_type(K)/
-// slice_type(V) (type constructors). Computed records receive no
-// checked-type event, so no handler can specialize their methods;
-// instead `generate_map` below is an ordinary compile-time procedure:
-// call it from a comptime block with concrete type names and it emits
-// init/get/insert/grow procedures specialized for that pair. Two
-// instantiations are generated here (string->u64 and u64->string).
+// HashMapOf(K, V) is a computed record type built with slice_type(...).
+// Computed records get no checked-type event, so methods can't be
+// auto-generated per instantiation. Instead, the compile-time procedure
+// `generate_map` below emits init/get/insert/grow for one concrete
+// (key, value) pair when called from a comptime block. Two instantiations
+// are generated: string -> u64 and u64 -> string.
 //
-// The table is open-addressing with linear probing, power-of-two capacity
-// (mask indexing; see hash helpers below).
-// growth at 70% load (rehash). No deletion (no tombstones needed).
+// The table is open-addressing (linear probing) over a power-of-two
+// capacity, doubling at 70% load. Keys are compared with ==; hashing is
+// FNV-1a for strings and a splitmix64 finalizer for integers, both in
+// wrapping arithmetic. No deletion (no tombstones).
 //
 //   ko run examples/hashmap/main.ko
-//   ko build --native-x86=hashmap examples/hashmap/main.ko
 
 HashMapOf :: (K: type, V: type) -> type {
-    return record_type_of("keys", slice_type(K), "vals", slice_type(V), "used", slice_type(bool), "count", u64, "cap", u64);
+    return record_type_of(
+        "keys", slice_type(K),
+        "vals", slice_type(V),
+        "used", slice_type(bool),
+        "count", u64,
+        "cap", u64,
+    );
 }
 
 StringU64Map :: HashMapOf(string, u64);
-
 U64StringMap :: HashMapOf(u64, string);
 
 main :: () -> u64 {
+    // string -> u64 map: insert, replace, look up.
     cities := string_u64_map_init();
     string_u64_map_insert(&cities, "Accra", 42);
     string_u64_map_insert(&cities, "Tarkwa", 24);
     string_u64_map_insert(&cities, "Kumasi", 17);
-    string_u64_map_insert(&cities, "Accra", 43);
-    total: u64 = 0;
-    if string_u64_map_get(cities, "Accra") |v| { total += v; }
-    if string_u64_map_get(cities, "Tarkwa") |v| { total += v; }
-    if string_u64_map_get(cities, "Ho") |ignored| { return 0; }
+    string_u64_map_insert(&cities, "Accra", 43); // replaces 42
 
+    // u64 -> string map: look up by code.
     codes := u64_string_map_init();
     u64_string_map_insert(&codes, 42, "Accra");
     u64_string_map_insert(&codes, 24, "Tarkwa");
-    if u64_string_map_get(codes, 42) |name| {
-        total += name.len;
-    }
-    // Force growth past the initial capacity of 16.
-    i: u64 = 0;
-    while i < 40 {
-        string_u64_map_insert(&cities, code_name(i), i);
-        i += 1;
-    }
-    if string_u64_map_get(cities, code_name(39)) |v| {
+
+    total: u64 = 0;
+    if string_u64_map_get(cities, "Accra") |v| {
         total += v;
     } else {
         return 0;
     }
-    return total;
+    if string_u64_map_get(cities, "Tarkwa") |v| {
+        total += v;
+    } else {
+        return 0;
+    }
+    if u64_string_map_get(codes, 42) |name| {
+        total += name.len;
+    } else {
+        return 0;
+    }
+
+    // Force growth past the initial capacity of 16.
+    i: u64 = 0;
+    while i < 40 {
+        string_u64_map_insert(&cities, key_text(i), i);
+        i += 1;
+    }
+    if string_u64_map_get(cities, key_text(39)) |v| {
+        total += v;
+    } else {
+        return 0;
+    }
+    return total; // 43 + 24 + 5 + 39 = 111
 }
 
-// --- runtime helpers used by the generated code ---------------------------
+test insert_get_replace_and_grow :: () -> bool {
+    m := string_u64_map_init();
+    string_u64_map_insert(&m, "a", 1);
+    string_u64_map_insert(&m, "b", 2);
+    string_u64_map_insert(&m, "a", 3); // replaces
 
-// FNV-1a fold for strings, splitmix64 finalizer for integers, using
-// wrapping arithmetic (explicit +%/*% — checked ops would trap).
+    if string_u64_map_get(m, "a") |v| {
+        if v != 3 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if string_u64_map_get(m, "missing") |_| {
+        return false;
+    }
+
+    i: u64 = 0;
+    while i < 40 {
+        string_u64_map_insert(&m, key_text(i), i * 2);
+        i += 1;
+    }
+    if string_u64_map_get(m, key_text(39)) |v| {
+        return v == 78 && m.count == 42;
+    }
+    return false;
+}
+
+// --- runtime helpers (also used by the generated code) --------------------
+
 hash_string :: (s: string) -> u64 {
     h: u64 = 1469598103934665603;
     for i in 0..s.len {
@@ -75,15 +118,15 @@ hash_u64 :: (x: u64) -> u64 {
     return z ^ (z >> 31);
 }
 
-code_name :: (i: u64) -> string {
-    b := name_builder_init();
-    name_builder_write(&b, "city");
+// Decimal text of a small integer, used for generated test keys.
+key_text :: (i: u64) -> string {
+    b := builder_init();
     digits: []u8 = fill_slice(20, 0);
     pos: u64 = 20;
     remaining := i;
     if remaining == 0 {
-        name_builder_write(&b, "0");
-        return name_builder_finish(b);
+        builder_write(&b, "0");
+        return builder_finish(b);
     }
     while remaining > 0 {
         pos -= 1;
@@ -91,18 +134,20 @@ code_name :: (i: u64) -> string {
         remaining /= 10;
     }
     for j in pos..20 {
-        name_builder_write_byte(&b, digits[j]);
+        builder_write_byte(&b, digits[j]);
     }
-    return name_builder_finish(b);
+    return builder_finish(b);
 }
+
+// --- string builder (runtime keys and compile-time source generation) -----
 
 Builder :: struct { buffer: []u8, len: u64 }
 
-name_builder_init :: () -> Builder {
+builder_init :: () -> Builder {
     return Builder { buffer: fill_slice(0, 0), len: 0 };
 }
 
-name_builder_write_byte :: (b: *Builder, byte: u8) -> void {
+builder_write_byte :: (b: *Builder, byte: u8) -> void {
     state := b.*;
     if state.len == state.buffer.len {
         grown: []u8 = fill_slice(state.buffer.len * 2 + 16, 0);
@@ -116,143 +161,114 @@ name_builder_write_byte :: (b: *Builder, byte: u8) -> void {
     b.* = state;
 }
 
-name_builder_write :: (b: *Builder, text: string) -> void {
+builder_write :: (b: *Builder, text: string) -> void {
     for i in 0..text.len {
-        name_builder_write_byte(b, text[i]);
+        builder_write_byte(b, text[i]);
     }
 }
 
-name_builder_finish :: (b: Builder) -> string {
+builder_finish :: (b: Builder) -> string {
     return bytes_to_string(b.buffer[0..b.len]);
-}
-
-test insert_get_replace_and_grow :: () -> bool {
-    m := string_u64_map_init();
-    string_u64_map_insert(&m, "a", 1);
-    string_u64_map_insert(&m, "b", 2);
-    string_u64_map_insert(&m, "a", 3);
-    if string_u64_map_get(m, "a") |v| {
-        if v != 3 { return false; }
-    } else {
-        return false;
-    }
-    if string_u64_map_get(m, "zzz") |ignored| {
-        return false;
-    }
-    i: u64 = 0;
-    while i < 40 {
-        string_u64_map_insert(&m, code_name(i), i * 2);
-        i += 1;
-    }
-    if string_u64_map_get(m, code_name(39)) |v| {
-        return v == 78 && m.count == 42;
-    }
-    return false;
 }
 
 // --- compile-time generation ----------------------------------------------
 
 comptime {
-    generate_map("string", "u64", "StringU64Map", "string_u64_map", "\"\"", "0");
-    generate_map("u64", "string", "U64StringMap", "u64_string_map", "0", "\"\"");
+    generate_map("string", "u64", "StringU64Map", "string_u64_map");
+    generate_map("u64", "string", "U64StringMap", "u64_string_map");
 }
 
-h_init :: () -> Builder {
-    return Builder { buffer: fill_slice(0, 0), len: 0 };
-}
-
-h_write_byte :: (b: *Builder, byte: u8) -> void {
-    state := b.*;
-    if state.len == state.buffer.len {
-        grown: []u8 = fill_slice(state.buffer.len * 2 + 16, 0);
-        for i in 0..state.len {
-            grown[i] = state.buffer[i];
-        }
-        state.buffer = grown;
+empty_literal :: (ty: string) -> string {
+    if ty == "string" {
+        return "\"\"";
     }
-    state.buffer[state.len] = byte;
-    state.len += 1;
-    b.* = state;
-}
-
-h_write :: (b: *Builder, text: string) -> void {
-    for i in 0..text.len {
-        h_write_byte(b, text[i]);
+    if ty == "bool" {
+        return "false";
     }
+    return "0";
 }
 
-// Emit a hash map type plus init/get/insert/grow for (key_ty, val_ty).
-// key_empty/val_empty are source literals for empty slots.
-generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: string, key_empty: string, val_empty: string) -> void {
+// Emit init/find/get/grow/insert for one concrete (key_ty, val_ty) pair.
+// type_name is the computed HashMapOf alias; prefix names the procedures.
+generate_map :: (key_ty: string, val_ty: string, type_name: string, prefix: string) -> void {
     hash_fn := "hash_u64";
     if key_ty == "string" {
         hash_fn = "hash_string";
     } else if key_ty != "u64" && key_ty != "i64" && key_ty != "u32" && key_ty != "i32" && key_ty != "u16" && key_ty != "i16" && key_ty != "u8" && key_ty != "i8" {
-        m := h_init();
-        h_write(&m, "generate_map: unsupported key type ");
-        h_write(&m, key_ty);
-        compile_error(name_builder_finish(m));
+        m := builder_init();
+        builder_write(&m, "generate_map: unsupported key type ");
+        builder_write(&m, key_ty);
+        compile_error(builder_finish(m));
         return;
     }
-    b := h_init();
-    // init
-    h_write(&b, prefix);
-    h_write(&b, "_init :: () -> ");
-    h_write(&b, type_name);
-    h_write(&b, " { return ");
-    h_write(&b, type_name);
-    h_write(&b, " { keys: fill_slice(16, ");
-    h_write(&b, key_empty);
-    h_write(&b, "), vals: fill_slice(16, ");
-    h_write(&b, val_empty);
-    h_write(&b, "), used: fill_slice(16, false), count: 0, cap: 16 }; }\n");
-    // find slot (index of key or empty slot)
-    h_write(&b, prefix);
-    h_write(&b, "_find :: (m: ");
-    h_write(&b, type_name);
-    h_write(&b, ", key: ");
-    h_write(&b, key_ty);
-    h_write(&b, ") -> u64 { idx := ");
-    h_write(&b, hash_fn);
-    h_write(&b, "(key) & (m.cap - 1); while m.used[idx] { if m.keys[idx] == key { return idx; } idx = (idx + 1) & (m.cap - 1); } return idx; }\n");
-    // get
-    h_write(&b, prefix);
-    h_write(&b, "_get :: (m: ");
-    h_write(&b, type_name);
-    h_write(&b, ", key: ");
-    h_write(&b, key_ty);
-    h_write(&b, ") -> ?");
-    h_write(&b, val_ty);
-    h_write(&b, " { idx := ");
-    h_write(&b, prefix);
-    h_write(&b, "_find(m, key); if m.used[idx] { return m.vals[idx]; } return none; }\n");
-    // grow
-    h_write(&b, prefix);
-    h_write(&b, "_grow :: (m: *");
-    h_write(&b, type_name);
-    h_write(&b, ") -> void { state := m.*; newcap := state.cap * 2; fresh := ");
-    h_write(&b, type_name);
-    h_write(&b, " { keys: fill_slice(newcap, ");
-    h_write(&b, key_empty);
-    h_write(&b, "), vals: fill_slice(newcap, ");
-    h_write(&b, val_empty);
-    h_write(&b, "), used: fill_slice(newcap, false), count: 0, cap: newcap }; for i in 0..state.keys.len { if state.used[i] { ");
-    h_write(&b, prefix);
-    h_write(&b, "_insert(&fresh, state.keys[i], state.vals[i]); } } m.* = fresh; }\n");
-    // insert
-    h_write(&b, prefix);
-    h_write(&b, "_insert :: (m: *");
-    h_write(&b, type_name);
-    h_write(&b, ", key: ");
-    h_write(&b, key_ty);
-    h_write(&b, ", value: ");
-    h_write(&b, val_ty);
-    h_write(&b, ") -> void { state := m.*; idx := ");
-    h_write(&b, prefix);
-    h_write(&b, "_find(state, key); if state.used[idx] { state.vals[idx] = value; m.* = state; return; } if (state.count + 1) * 10 > state.cap * 7 { ");
-    h_write(&b, prefix);
-    h_write(&b, "_grow(m); state = m.*; idx = ");
-    h_write(&b, prefix);
-    h_write(&b, "_find(state, key); } state.keys[idx] = key; state.vals[idx] = value; state.used[idx] = true; state.count += 1; m.* = state; }");
-    emit_source(name_builder_finish(b));
+    key_empty := empty_literal(key_ty);
+    val_empty := empty_literal(val_ty);
+
+    b := builder_init();
+
+    // init: fresh table at capacity 16.
+    builder_write(&b, prefix);
+    builder_write(&b, "_init :: () -> ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { return ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { keys: fill_slice(16, ");
+    builder_write(&b, key_empty);
+    builder_write(&b, "), vals: fill_slice(16, ");
+    builder_write(&b, val_empty);
+    builder_write(&b, "), used: fill_slice(16, false), count: 0, cap: 16 }; }\n");
+
+    // find: slot of key, or of the empty slot probing ends at.
+    builder_write(&b, prefix);
+    builder_write(&b, "_find :: (m: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, key_ty);
+    builder_write(&b, ") -> u64 { idx := ");
+    builder_write(&b, hash_fn);
+    builder_write(&b, "(key) & (m.cap - 1); while m.used[idx] { if m.keys[idx] == key { return idx; } idx = (idx + 1) & (m.cap - 1); } return idx; }\n");
+
+    // get.
+    builder_write(&b, prefix);
+    builder_write(&b, "_get :: (m: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, key_ty);
+    builder_write(&b, ") -> ?");
+    builder_write(&b, val_ty);
+    builder_write(&b, " { idx := ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(m, key); if m.used[idx] { return m.vals[idx]; } return none; }\n");
+
+    // grow: double capacity and rehash every live entry.
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow :: (m: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> void { state := m.*; newcap := state.cap * 2; fresh := ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { keys: fill_slice(newcap, ");
+    builder_write(&b, key_empty);
+    builder_write(&b, "), vals: fill_slice(newcap, ");
+    builder_write(&b, val_empty);
+    builder_write(&b, "), used: fill_slice(newcap, false), count: 0, cap: newcap }; for i in 0..state.keys.len { if state.used[i] { ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_insert(&fresh, state.keys[i], state.vals[i]); } } m.* = fresh; }\n");
+
+    // insert: replace in place, grow first if over 70% load.
+    builder_write(&b, prefix);
+    builder_write(&b, "_insert :: (m: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, key_ty);
+    builder_write(&b, ", value: ");
+    builder_write(&b, val_ty);
+    builder_write(&b, ") -> void { state := m.*; idx := ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(state, key); if state.used[idx] { state.vals[idx] = value; m.* = state; return; } if (state.count + 1) * 10 > state.cap * 7 { ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow(m); state = m.*; idx = ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(state, key); } state.keys[idx] = key; state.vals[idx] = value; state.used[idx] = true; state.count += 1; m.* = state; }");
+
+    emit_source(builder_finish(b));
 }
