@@ -23,8 +23,7 @@ do not generate declarations — unless the entry file itself declares
 `build`/handlers or a top-level `comptime {}` block, which opts every
 command into the pipeline. Both builds and `:KoRun!` pass a sibling
 `build.ko` when one exists, and otherwise use the single-path form.
-Use `:KoBuild!` for the reflection example and `:KoBuild` for programs
-using floats.
+Use `:KoBuild!` to compile with the direct Linux x86-64 emitter.
 
 For a standalone project, save the following as `main.ko` in a new directory.
 Run `:KoRun` or `:KoBuild`. The compiler embeds the standard library.
