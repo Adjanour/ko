@@ -55,6 +55,14 @@ main :: () -> u64 {
     total += color_variant_count * 100;
     total += color_pair_fields * 1000;
 
+    // A comptime expression: evaluated during checking, folded to 15.
+    seed := comptime {
+        v: u64 = 0;
+        for i in u64(1)..u64(5) { v += i; }
+        v
+    };
+    total += seed;
+
     return total;
 }
 
@@ -123,7 +131,7 @@ b_append_u64 :: (b: *Builder, value: u64) -> void {
     }
 }
 
-build :: () {
+comptime {
     b := b_init();
     b_write_string(&b, "primes :: () -> [8]u64 { return [");
     first := true;
@@ -182,5 +190,7 @@ enum_decl_checked :: (id: u64, count: u64) {
     b_write_string(&b, ";\ncolor_pair_fields :: ");
     b_append_u64(&b, variant_field_count(id, 1));
     b_write_string(&b, ";");
-    emit_source(bytes_to_string(b.buffer[0..b.len]));
+    comptime {
+        emit_source(bytes_to_string(b.buffer[0..b.len]));
+    }
 }

@@ -375,6 +375,9 @@ pub const Node = struct {
         root,
         import_decl,
         named_decl,
+        comptime_decl,
+        comptime_expr,
+        comptime_stmt,
 
         // Primary and postfix expressions
         identifier,

@@ -10,7 +10,8 @@ module.exports = grammar({
   ],
 
   rules: {
-    source_file: $ => repeat(choice($.external, $.import_declaration, $.declaration, ";")),
+    source_file: $ => repeat(choice($.external, $.import_declaration, $.declaration, $.comptime_declaration, ";")),
+    comptime_declaration: $ => seq('comptime', $.block),
     import_declaration: $ => seq('import', $.module_path, ';'),
     module_path: $ => seq($.identifier, repeat(seq('.', $.identifier))),
     declaration: $ => seq(optional(choice('private', 'test')), $.identifier, '::', choice($.procedure, $.struct_type, $.enum_type, seq($.expression, ';'))),
@@ -44,7 +45,8 @@ module.exports = grammar({
     break_statement: $ => seq('break', ';'),
     continue_statement: $ => seq('continue', ';'),
     assignment: $ => seq($.expression, choice('=', '+=', '-=', '*=', '/='), $.expression, ';'),
-    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.if_expression, $.match_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
+    expression: $ => choice($.binary_expression, $.unary_expression, $.call_expression, $.index_expression, $.field_expression, $.array_literal, $.struct_literal, $.if_expression, $.match_expression, $.comptime_expression, $.literal, $.identifier, seq('.', $.identifier), seq('(', $.expression, ')')),
+    comptime_expression: $ => seq('comptime', choice($.block, $.expression)),
     binary_expression: $ => choice(
       prec.right(1, seq($.expression, 'or', choice($.expression, $.block, 'break', 'continue', seq('return', optional($.expression))))),
       ...[['|>'], ['..'], ['||'], ['&&'], ['==', '!='], ['<', '>', '<=', '>='], ['+', '-'], ['*', '/', '%']]

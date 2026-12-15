@@ -393,6 +393,11 @@ const Resolver = struct {
             .return_stmt => if (data == .node) return self.resolveExpr(self.forest.child(node)),
             .grouped_expr, .negate, .address_of, .dereference, .logical_not, .try_expr, .expr_stmt, .defer_stmt, .block_tail => return self.resolveExpr(self.forest.child(node)),
             .block => return self.resolveBlock(node, null),
+            .comptime_expr, .comptime_stmt => {
+                const operand = self.forest.child(node);
+                if (self.forest.tag(operand) == .block) return self.resolveBlock(operand, null);
+                return self.resolveExpr(operand);
+            },
             .if_expr, .while_stmt => {
                 const parts = self.children(node);
                 if (try self.resolveExpr(parts[0])) |diagnostic| return diagnostic;
@@ -928,6 +933,9 @@ pub fn checkFile(
         .externals = externals,
     };
     for (declarations) |declaration| {
+        // Compile-time blocks are executed by the generation pipeline, not
+        // checked as runtime declarations.
+        if (forest.tag(declaration) == .comptime_decl) continue;
         if (forest.tag(declaration) != .named_decl)
             return .{ .type_error = .{ .span = forest.span(declaration), .kind = .unsupported_syntax } };
         const definition = forest.child(declaration);
@@ -1012,6 +1020,7 @@ pub fn checkFile(
         };
         resolver.locals.clearRetainingCapacity();
         for (declarations) |declaration| {
+            if (forest.tag(declaration) == .comptime_decl) continue;
             const definition = forest.child(declaration);
             const definition_tag = forest.tag(definition);
             if (definition_tag == .procedure or definition_tag == .struct_type or definition_tag == .enum_type) continue;
@@ -1040,6 +1049,7 @@ pub fn checkFile(
             }
         }
         for (declarations) |declaration| {
+            if (forest.tag(declaration) == .comptime_decl) continue;
             const tag = forest.tag(forest.child(declaration));
             if (tag == .procedure or tag == .struct_type or tag == .enum_type) continue;
             _ = checker.namedValue(declaration, declaration) catch |err| switch (err) {
@@ -1797,6 +1807,34 @@ const ScalarChecker = struct {
                         try self.checkNotEscaping(right);
                     }
                 },
+                .comptime_stmt => {
+                    // Self-contained blocks execute now, at compile time, and
+                    // are marked in the constants table so lowering skips
+                    // them. Blocks referencing enclosing locals belong to
+                    // build/handler procedures (already compile-time code):
+                    // they lower inline and run at dispatch.
+                    const operand = self.forest.child(statement);
+                    const saved_return = self.return_type;
+                    const saved_loop_depth = self.loop_depth;
+                    const saved_defer = self.inside_defer;
+                    const saved_type_values = self.allow_type_values;
+                    defer {
+                        self.allow_type_values = saved_type_values;
+                        self.return_type = saved_return;
+                        self.loop_depth = saved_loop_depth;
+                        self.inside_defer = saved_defer;
+                    }
+                    self.allow_type_values = true;
+                    self.loop_depth = 0;
+                    self.inside_defer = false;
+                    self.return_type = null;
+                    _ = try self.checkBlock(operand, false, null);
+                    if (self.evaluator != null and self.constants != null and !self.referencesOuterLocal(operand)) {
+                        self.types[operand.file][operand.index] = .unit;
+                        _ = try self.evaluateCheckedExpression(operand);
+                        self.constants.?[statement.file][statement.index] = .unit;
+                    }
+                },
                 .expr_stmt => returns = (try self.checkDiscarded(self.forest.child(statement))) or returns,
                 .defer_stmt => {
                     const depth = self.loop_depth;
@@ -2550,6 +2588,42 @@ const ScalarChecker = struct {
         return value;
     }
 
+    /// True when `node`'s subtree references a local declared outside it
+    /// (parameters and locals of enclosing scopes) — such comptime code
+    /// cannot be lifted into a synthetic compile-time procedure.
+    fn referencesOuterLocal(self: *ScalarChecker, node: Ast.NodeId) bool {
+        const root_span = self.forest.span(node);
+        var stack: std.ArrayList(Ast.NodeId) = .empty;
+        defer stack.deinit(self.allocator);
+        stack.append(self.allocator, node) catch return false;
+        while (stack.pop()) |current| {
+            if (current.file == node.file and self.forest.tag(current) == .identifier) {
+                if (self.bindings[current.file][current.index]) |binding| {
+                    switch (self.forest.tag(binding)) {
+                        .inferred_decl, .typed_decl, .parameter, .capture => {
+                            const span = self.forest.span(binding);
+                            const inside = binding.file == node.file and span.start >= root_span.start and span.end <= root_span.end;
+                            if (!inside) return true;
+                        },
+                        else => {},
+                    }
+                }
+            }
+            switch (self.forest.data(current)) {
+                .node_range => for (self.children(current)) |child| {
+                    stack.append(self.allocator, child) catch return false;
+                },
+                .node => |child_index| stack.append(self.allocator, .{ .file = current.file, .index = child_index }) catch return false,
+                .node_and_node => |pair| {
+                    stack.append(self.allocator, .{ .file = current.file, .index = pair[0] }) catch return false;
+                    stack.append(self.allocator, .{ .file = current.file, .index = pair[1] }) catch return false;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn evaluateCheckedExpression(self: *ScalarChecker, expression: Ast.NodeId) Error!Value {
         const evaluate = self.evaluator orelse return self.fail(expression, .expected_integer_constant);
         // The evaluator receives per-file checked storage aliased over the
@@ -2660,7 +2734,7 @@ const ScalarChecker = struct {
         }
         if (expected) |target| {
             const tag = self.forest.tag(node);
-            const contextual = tag == .if_expr or tag == .match_expr or tag == .grouped_expr or
+            const contextual = tag == .if_expr or tag == .match_expr or tag == .grouped_expr or tag == .comptime_expr or
                 ((tag == .call or tag == .pipe) and self.isUnboundName(callSite(self.forest, node).callee, "fail"));
             if (!contextual and target.liftedPayload() != null) {
                 var wrapped = target;
@@ -2713,6 +2787,40 @@ const ScalarChecker = struct {
                 break :blk try self.checkReference(node, declaration);
             },
             .grouped_expr => try self.checkExpr(self.forest.child(node), expected),
+            .comptime_expr => blk: {
+                // Evaluate the operand at compile time (like a named
+                // constant) and fold the result into the constants table;
+                // IR lowering emits it as a literal.
+                const operand = self.forest.child(node);
+                const saved_return = self.return_type;
+                const saved_loop_depth = self.loop_depth;
+                const saved_defer = self.inside_defer;
+                const saved_type_values = self.allow_type_values;
+                defer {
+                    self.allow_type_values = saved_type_values;
+                    self.return_type = saved_return;
+                    self.loop_depth = saved_loop_depth;
+                    self.inside_defer = saved_defer;
+                }
+                self.allow_type_values = true;
+                self.loop_depth = 0;
+                self.inside_defer = false;
+                self.return_type = null;
+                const ty: ScalarType = if (self.forest.tag(operand) == .block) blk2: {
+                    const result = try self.checkBlock(operand, true, expected);
+                    break :blk2 switch (result) {
+                        .value => |value_ty| value_ty,
+                        .returns => return self.fail(node, .missing_block_value),
+                        .falls_through => .unit,
+                    };
+                } else try self.checkExpr(operand, expected);
+                self.types[operand.file][operand.index] = ty;
+                if (self.evaluator != null and self.constants != null and !self.referencesOuterLocal(operand)) {
+                    const value = try self.evaluateCheckedExpression(operand);
+                    self.constants.?[node.file][node.index] = value;
+                }
+                break :blk ty;
+            },
             .address_of => blk: {
                 const place = unwrapGroups(self.forest, self.forest.child(node));
                 const target = expected orelse return self.fail(node, .expected_single_pointer);

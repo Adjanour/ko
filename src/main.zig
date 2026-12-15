@@ -165,6 +165,7 @@ fn entryDeclaresInlineBuild(graph: ko.modules.SourceGraph) bool {
     const ast = &graph.files[0];
     const root_range = ast.nodes.items(.data)[0].node_range;
     for (ast.extra_data.items[root_range.start..root_range.end]) |child| {
+        if (ast.nodes.items(.tag)[child] == .comptime_decl) return true;
         if (ast.nodes.items(.tag)[child] != .named_decl) continue;
         const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
         if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "type_decl_checked") or std.mem.eql(u8, name, "enum_decl_checked")) return true;

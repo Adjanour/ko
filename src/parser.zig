@@ -136,6 +136,19 @@ pub const Parser = struct {
             .identifier => blk: {
                 // Modifiers are contextual, which keeps existing declarations named private or test valid.
                 const start = self.token_cursor;
+                // Inline compile-time block: `comptime { ... }` at top level.
+                // The block is extracted into a synthetic procedure and run
+                // by the build pipeline (see reflection.compileInputs).
+                if (std.mem.eql(u8, self.tokenText(start), "comptime") and self.peekAt(start + 1) == .l_brace) {
+                    const comptime_token = try self.expect(.identifier);
+                    const block = try self.parseBlock(true);
+                    break :blk try self.addNodeWithSpanStart(
+                        .comptime_decl,
+                        comptime_token,
+                        .{ .node = block },
+                        self.tokens.items(.start)[start],
+                    );
+                }
                 if (self.peekAt(start + 1) != .identifier or self.peekAt(start + 2) != .colon_colon)
                     break :blk self.parseNamedDeclaration();
                 const modifier = self.tokenText(start);
@@ -463,10 +476,18 @@ pub const Parser = struct {
                 self.parseInferredDeclaration()
             else if (self.peekAt(self.token_cursor + 1) == .colon)
                 self.parseTypedDeclaration()
+            else if (std.mem.eql(u8, self.tokenText(self.token_cursor), "comptime") and self.peekAt(self.token_cursor + 1) == .l_brace)
+                self.parseComptimeStatement()
             else
                 self.parseExpressionStatement(),
             else => self.parseExpressionStatement(),
         };
+    }
+
+    fn parseComptimeStatement(self: *Parser) ParseError!NodeIndex {
+        const token = try self.expect(.identifier);
+        const block = try self.parseBlock(false);
+        return self.addNode(.comptime_stmt, token, .{ .node = block });
     }
 
     fn parseInferredDeclaration(self: *Parser) ParseError!NodeIndex {
@@ -799,12 +820,34 @@ pub const Parser = struct {
         return self.addNodeWithSpanStart(.call, open_paren, .{ .node_range = try self.appendChildren(children.items) }, self.nodeSpan(callee).start);
     }
 
+    fn isComptimeOperandStart(self: *Parser, token: TokenIndex) bool {
+        return switch (self.peekAt(token)) {
+            .l_brace, .identifier, .number_literal, .string_literal, .char_literal,
+            .keyword_true, .keyword_false, .keyword_if, .keyword_match, .keyword_struct, .keyword_enum,
+            .l_paren, .l_bracket, .minus => true,
+            else => false,
+        };
+    }
+
     fn parsePrimaryExpression(self: *Parser, allow_struct_literal: bool) ParseError!NodeIndex {
         return switch (self.peek()) {
-            .identifier => if (allow_struct_literal and self.isPathFollowedByBrace())
-                self.parseStructLiteral()
-            else
-                self.addNode(.identifier, self.advance(), .{ .none = {} }),
+            .identifier => blk: {
+                // `comptime <expr>` evaluates at compile time. A plain
+                // variable literally named `comptime` still works when the
+                // next token cannot start an operand expression.
+                const start = self.token_cursor;
+                if (std.mem.eql(u8, self.tokenText(start), "comptime") and self.isComptimeOperandStart(start + 1)) {
+                    const token = try self.expect(.identifier);
+                    const operand = if (self.peek() == .l_brace)
+                        try self.parseBlock(true)
+                    else
+                        try self.parseExpression(allow_struct_literal);
+                    break :blk try self.addNode(.comptime_expr, token, .{ .node = operand });
+                }
+                if (allow_struct_literal and self.isPathFollowedByBrace())
+                    break :blk self.parseStructLiteral();
+                break :blk self.addNode(.identifier, self.advance(), .{ .none = {} });
+            },
             .number_literal, .string_literal, .char_literal, .keyword_true, .keyword_false => self.addNode(.literal, self.advance(), .{ .none = {} }),
             .period => self.parseEnumLiteral(),
             .l_bracket => {
@@ -1015,6 +1058,7 @@ fn isStatementNode(tag: Node.Tag) bool {
         .expr_stmt,
         .while_stmt,
         .for_stmt,
+        .comptime_stmt,
         => true,
         else => false,
     };

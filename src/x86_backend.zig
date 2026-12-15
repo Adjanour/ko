@@ -4150,7 +4150,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
     var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
     defer image.deinit();
-    try std.testing.expectEqual(interpreter.Value{ .integer = 2334 }, try image.run());
+    try std.testing.expectEqual(interpreter.Value{ .integer = 2344 }, try image.run());
     const module = try ir.lowerModule(allocator, &image.program, "main");
     defer module.deinit(allocator);
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -4162,7 +4162,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     defer allocator.free(outcome.stdout);
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
-    try std.testing.expectEqualStrings("2334\n", outcome.stdout);
+    try std.testing.expectEqualStrings("2344\n", outcome.stdout);
 }
 
 test "the file parser runs on the direct emitter" {

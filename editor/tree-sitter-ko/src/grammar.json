@@ -21,11 +21,28 @@
             "name": "declaration"
           },
           {
+            "type": "SYMBOL",
+            "name": "comptime_declaration"
+          },
+          {
             "type": "STRING",
             "value": ";"
           }
         ]
       }
+    },
+    "comptime_declaration": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "comptime"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "block"
+        }
+      ]
     },
     "import_declaration": {
       "type": "SEQ",
@@ -1303,6 +1320,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "comptime_expression"
+        },
+        {
+          "type": "SYMBOL",
           "name": "literal"
         },
         {
@@ -1336,6 +1357,28 @@
             {
               "type": "STRING",
               "value": ")"
+            }
+          ]
+        }
+      ]
+    },
+    "comptime_expression": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "comptime"
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "block"
+            },
+            {
+              "type": "SYMBOL",
+              "name": "expression"
             }
           ]
         }

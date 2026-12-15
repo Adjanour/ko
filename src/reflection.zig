@@ -224,11 +224,27 @@ fn compileInputs(
     // Names the metaprogram source already declares win over extracted ones.
     var extracted: std.ArrayList(u8) = .empty;
     defer extracted.deinit(allocator);
+    var comptime_names: std.ArrayList([]const u8) = .empty;
+    defer comptime_names.deinit(allocator);
     if (graph) |input| {
         if (input.files.len != 0) {
             const ast = &input.files[0];
             const root_range = ast.nodes.items(.data)[0].node_range;
             for (ast.extra_data.items[root_range.start..root_range.end]) |child| {
+                if (ast.nodes.items(.tag)[child] == .comptime_decl) {
+                    // Rewrite `comptime { ... }` as a synthetic procedure the
+                    // pipeline dispatches right after `build`.
+                    const span = ast.spans.items[child];
+                    const text = ast.source[span.start..span.end];
+                    const brace = std.mem.indexOfScalar(u8, text, '{') orelse continue;
+                    const synth = try std.fmt.allocPrint(allocator, "__comptime_{d}", .{comptime_names.items.len});
+                    try comptime_names.append(allocator, synth);
+                    try extracted.appendSlice(allocator, synth);
+                    try extracted.appendSlice(allocator, " :: () ");
+                    try extracted.appendSlice(allocator, text[brace..]);
+                    try extracted.append(allocator, '\n');
+                    continue;
+                }
                 if (ast.nodes.items(.tag)[child] != .named_decl) continue;
                 if (ast.nodes.items(.is_test)[child]) continue;
                 const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
@@ -293,6 +309,9 @@ fn compileInputs(
     };
     defer build_program.deinit();
     _ = try dispatch(&build_program, &services, "build", null, &.{});
+    for (comptime_names.items) |comptime_name| {
+        _ = try dispatch(&build_program, &services, comptime_name, null, &.{});
+    }
     var wave_arena = std.heap.ArenaAllocator.init(backing);
     defer wave_arena.deinit();
     var dispatched: usize = 0;

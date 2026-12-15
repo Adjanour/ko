@@ -670,6 +670,11 @@ pub fn lower(allocator: std.mem.Allocator, program: *const interpreter.Program, 
     };
     errdefer allocator.free(string_bytes);
     try result.verify(allocator);
+    // Mirror lower()'s success-path cleanup: scoped lowering pops every
+    // defer frame it pushes, leaving only the (now empty) stack buffer.
+    std.debug.assert(builder.defer_frames.items.len == 0);
+    builder.defer_frames.deinit(allocator);
+    builder.defer_frames = .empty;
     builder.locals.deinit(allocator);
     return result;
 }
@@ -719,6 +724,11 @@ pub fn lowerExpression(allocator: std.mem.Allocator, program: *const interpreter
     };
     errdefer allocator.free(string_bytes);
     try result.verify(allocator);
+    // Mirror lower()'s success-path cleanup: scoped lowering pops every
+    // defer frame it pushes, leaving only the (now empty) stack buffer.
+    std.debug.assert(builder.defer_frames.items.len == 0);
+    builder.defer_frames.deinit(allocator);
+    builder.defer_frames = .empty;
     builder.locals.deinit(allocator);
     return result;
 }
@@ -931,6 +941,20 @@ const Builder = struct {
                 // Bare match statement: arms lower into blocks, control rejoins
                 // at the match join block, and the loop continues there.
                 _ = try self.lowerMatch(statement, false);
+            },
+            .comptime_stmt => {
+                if (self.program.checked.constantOf(statement) == null) {
+                    // References enclosing locals: only meaningful in
+                    // build/handler procs, which run at compile time by
+                    // dispatch — lower the block inline so it executes then.
+                    const operand = ast.child(statement);
+                    const inner = try self.reserveBlock();
+                    const join = try self.reserveBlock();
+                    try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .jump = inner } });
+                    try self.lowerScoped(inner, operand, join, loop, null);
+                    try self.startBlock(join);
+                }
+                // Otherwise the checker already executed it at compile time.
             },
             .return_stmt => {
                 try self.lowerReturn(statement);
@@ -1343,6 +1367,34 @@ const Builder = struct {
                 return error.UnsupportedIrOperation;
             },
             .grouped_expr => self.expression(ast.child(node)),
+            .comptime_expr => blk: {
+                // The checker evaluated this at compile time and stored the
+                // folded value; emit it as a literal (scalars/strings v1).
+                const value = self.program.checked.constantOf(node) orelse return error.UnsupportedIrOperation;
+                break :blk switch (value) {
+                    .integer => |int| try self.emit(node, .{ .constant = int }),
+                    .boolean => |flag| try self.emit(node, .{ .boolean = flag }),
+                    .float => |float| try self.emit(node, .{ .float = float }),
+                    .string => |bytes| blk2: {
+                        const start: u32 = @intCast(self.string_bytes.items.len);
+                        try self.string_bytes.appendSlice(self.allocator, bytes);
+                        break :blk2 try self.emit(node, .{ .string = .{ .start = start, .count = @intCast(bytes.len) } });
+                    },
+                    else => return error.UnsupportedIrOperation,
+                };
+            },
+            .block => blk: {
+                // Block as a value (comptime blocks reach here through the
+                // evaluator's synthetic wrapper): lower scoped, load the tail.
+                const ty = self.program.checked.typeOf(node) orelse .unit;
+                const local = try self.addTemporary(node, ty);
+                const join = try self.reserveBlock();
+                const inner = try self.reserveBlock();
+                try self.finishActive(.{ .span = ast.span(node), .operation = .{ .jump = inner } });
+                try self.lowerScoped(inner, node, join, null, local);
+                try self.startBlock(join);
+                break :blk try self.emitTyped(node, ty, .{ .load_local = local });
+            },
             .try_expr => blk: {
                 const operand = try self.expression(ast.child(node));
                 if (!self.hasDefers(0)) break :blk self.emit(node, .{ .try_value = operand });

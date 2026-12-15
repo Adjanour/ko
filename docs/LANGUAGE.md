@@ -1382,6 +1382,28 @@ generated declarations or cross-module record types in annotations (the
 build program is checked without the import graph), and a proc named
 `build` in the entry module is therefore reserved for the pipeline.
 Single-path `ko build main.ko` (no build file) is the inline form.
+
+Compile-time code is marked with the contextual word `comptime`, usable
+anywhere an expression or statement is:
+
+- `comptime { ... }` at the top level is a compile-time declaration,
+  executed by the pipeline (in source order, after `build`) — the inline
+  form of a build procedure body, typically `emit_source`-ing generated
+  declarations. Comptime declarations only run when the pipeline runs
+  (inline entry module or `ko build`), and only in the entry module.
+- `comptime <expr>` (including `comptime { ... }` blocks with a tail
+  value) evaluates its operand during checking and folds the result to a
+  constant (integers, booleans, floats, strings), like a named constant.
+- `comptime { ... }` as a statement executes during checking when the
+  block is self-contained (no references to enclosing locals); blocks
+  that reference enclosing locals are only supported inside
+  build/handler procedures, where they execute inline at dispatch.
+
+Ordinary constant declarations and type-producing procedure calls in
+annotations are compile-time-evaluated by the same machinery without any
+marker. `emit_source` from ordinary const evaluation remains an error
+(constants cannot submit declarations); generation belongs in `build`,
+handlers, or comptime blocks.
 Generated files use that module's existing import bindings and cannot
 declare new imports. A generated-code diagnostic points to the fragment and
 to the call that emitted it.

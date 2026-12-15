@@ -731,6 +731,16 @@ const Frame = struct {
                 return value;
             },
             .grouped_expr, .expr_stmt => return self.eval(program.forest.child(node)),
+            .comptime_expr => {
+                // Folded by the checker when possible; evaluating a pure
+                // operand here yields the same value in the interpreter.
+                if (program.checked.constantOf(node)) |value| return value;
+                return self.eval(program.forest.child(node));
+            },
+            .comptime_stmt => {
+                if (program.checked.constantOf(node) != null) return .unit;
+                return self.block(program.forest.child(node));
+            },
             .address_of => {
                 const place = sema.unwrapGroups(&program.forest, program.forest.child(node));
                 const type_id = program.checked.typeOf(node).?.pointer;
