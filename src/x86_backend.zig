@@ -4150,7 +4150,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
     var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
     defer image.deinit();
-    try std.testing.expectEqual(interpreter.Value{ .integer = 2344 }, try image.run());
+    try std.testing.expectEqual(interpreter.Value{ .integer = 2349 }, try image.run());
     const module = try ir.lowerModule(allocator, &image.program, "main");
     defer module.deinit(allocator);
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -4162,7 +4162,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     defer allocator.free(outcome.stdout);
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
-    try std.testing.expectEqualStrings("2344\n", outcome.stdout);
+    try std.testing.expectEqualStrings("2349\n", outcome.stdout);
 }
 
 test "the file parser runs on the direct emitter" {
@@ -4534,6 +4534,27 @@ test "x86 subslices of non-power-of-two elements keep their length" {
         \\    return total + count;
         \\}
     , null, "44\n");
+}
+
+test "comptime-marked procedures fold at call sites" {
+    // String-returning comptime proc called from runtime code.
+    try expectX86(std.testing.allocator,
+        \\comptime greeting :: () -> string { return "hi"; }
+        \\main :: () -> u64 { s := greeting(); return u64(s.len) * 100 + u64(s[0]); }
+    , null, "304\n");
+    // layout_size inside a comptime proc body (type values allowed there).
+    try expectX86(std.testing.allocator,
+        \\Seed :: struct { v: u16 }
+        \\comptime seed_size :: () -> u64 { return layout_size("Seed"); }
+        \\main :: () -> u64 { return seed_size() * 10 + 2; }
+    , null, "22\n");
+    // Local comptime declaration desugars to a comptime expression.
+    try expectX86(std.testing.allocator,
+        \\main :: () -> u64 {
+        \\    comptime base: u64 = 40;
+        \\    return base + 2;
+        \\}
+    , null, "42\n");
 }
 
 test "x86 emission traps checked overflow and division by zero" {

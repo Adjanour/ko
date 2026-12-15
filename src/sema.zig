@@ -903,6 +903,8 @@ pub fn checkFile(
     defer freePerFile(allocator, procedure_states);
     const externals = try allocPerFile(bool, allocator, forest, false);
     defer if (!succeeded) freePerFile(allocator, externals);
+    const comptime_procs = try allocPerFile(bool, allocator, forest, false);
+    defer freePerFile(allocator, comptime_procs);
 
     var module_declarations: std.ArrayList(Ast.NodeId) = .empty;
     defer module_declarations.deinit(allocator);
@@ -931,6 +933,7 @@ pub fn checkFile(
         .signature_states = signature_states,
         .procedure_states = procedure_states,
         .externals = externals,
+        .comptime_procs = comptime_procs,
     };
     for (declarations) |declaration| {
         // Compile-time blocks are executed by the generation pipeline, not
@@ -945,6 +948,8 @@ pub fn checkFile(
             externals[definition.file][definition.index] = true;
             procedure_states[definition.file][definition.index] = .ready;
         }
+        if (forest.isComptime(declaration) and forest.tag(definition) == .procedure)
+            comptime_procs[definition.file][definition.index] = true;
         switch (forest.tag(definition)) {
             .procedure => {},
             .struct_type => try record_declarations.append(allocator, declaration),
@@ -1173,6 +1178,9 @@ const ScalarChecker = struct {
     signature_depth: usize = 0,
     procedure_states: [][]ProcedureState = &.{},
     externals: [][]bool = &.{},
+    /// Per-definition flags for `comptime`-marked procedures (checker-local;
+    /// not transferred into ScalarFile results).
+    comptime_procs: [][]bool = &.{},
     enums: []const EnumDescriptor = &.{},
 
     const ProcedureState = enum { pending, checking, ready };
@@ -1408,18 +1416,37 @@ const ScalarChecker = struct {
 
     fn computedLayoutSize(context: *anyopaque, name: []const u8, node: Ast.NodeId) Error!usize {
         const self: *ScalarChecker = @ptrCast(@alignCast(context));
-        const layouts = self.active_layouts orelse return self.fail(node, .compile_time_type_required);
-        const layout = layouts.namedLayout(.{ .module = self.forest.nodeModule(node), .name = name }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidComputedFieldType => return error.InvalidScalar,
-            error.RecursiveRecordLayout => return self.fail(node, .layout_dependency_cycle),
-            else => {
-                const failure = self.fail(node, .invalid_record);
-                self.diagnostic.record_error = err;
-                return failure;
-            },
-        };
-        return layout.size;
+        if (self.active_layouts) |layouts| {
+            const layout = layouts.namedLayout(.{ .module = self.forest.nodeModule(node), .name = name }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidComputedFieldType => return error.InvalidScalar,
+                error.RecursiveRecordLayout => return self.fail(node, .layout_dependency_cycle),
+                else => {
+                    const failure = self.fail(node, .invalid_record);
+                    self.diagnostic.record_error = err;
+                    return failure;
+                },
+            };
+            return layout.size;
+        }
+        // Outside layout resolution (e.g. folding a comptime proc call
+        // from a runtime body), answer from the semantic type table,
+        // whose sizes are already computed.
+        const module = self.forest.nodeModule(node);
+        for (self.record_types.records) |descriptor| {
+            if (descriptor.module == module and std.mem.eql(u8, descriptor.name, name))
+                return descriptor.size;
+        }
+        if (std.mem.eql(u8, name, "string")) return 2 * self.target.pointer_size;
+        const primitive_id: ?records.TypeId = if (std.mem.eql(u8, name, "bool"))
+            .boolean
+        else
+            std.meta.stringToEnum(records.TypeId, name);
+        if (primitive_id) |id| {
+            if (@backingInt(id) < @backingInt(records.TypeId.record))
+                return self.target.primitive(id).size;
+        }
+        return self.fail(node, .compile_time_type_required);
     }
 
     fn validFieldName(name: []const u8) bool {
@@ -1594,6 +1621,10 @@ const ScalarChecker = struct {
         for (self.children(parts[0])) |parameter| {
             if (self.types[parameter.file][parameter.index].? == .meta_type) self.allow_type_values = true;
         }
+        // Comptime procedures may use layout_size/type values in their bodies
+        // even with scalar signatures.
+        if (procedure.file < self.comptime_procs.len and self.comptime_procs[procedure.file][procedure.index])
+            self.allow_type_values = true;
         const completion = try self.checkBlock(parts[parts.len - 1], false, null);
         if (self.return_type != null and completion != .returns)
             return self.fail(procedure, .missing_return);
@@ -2490,7 +2521,19 @@ const ScalarChecker = struct {
         for (parameters, 0..) |parameter, argument| {
             _ = try self.checkExpr(site.arguments.at(argument), self.types[parameter.file][parameter.index].?);
         }
-        return if (parts.len == 3) self.types[parts[1].file][parts[1].index] else null;
+        const result_ty: ?ScalarType = if (parts.len == 3) self.types[parts[1].file][parts[1].index] else null;
+        // Calls to `comptime`-marked procedures fold at compile time from
+        // any context: evaluate now and store the constant at the call node
+        // (IR and AST interpreter both short-circuit on it). The node's type
+        // must be registered first for the evaluator's IR lowering.
+        if (procedure.file < self.comptime_procs.len and self.comptime_procs[procedure.file][procedure.index] and
+            self.evaluator != null and self.constants != null)
+        {
+            if (result_ty) |ty| self.types[node.file][node.index] = ty;
+            const value = try self.evaluateCheckedExpression(node);
+            self.constants.?[node.file][node.index] = value;
+        }
+        return result_ty;
     }
 
     fn isUnboundName(self: *const ScalarChecker, node: Ast.NodeId, name: []const u8) bool {

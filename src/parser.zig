@@ -167,11 +167,13 @@ pub const Parser = struct {
                     self.nodes.items(.is_extern)[declaration] = true;
                     return declaration;
                 }
-                if (!is_test and !std.mem.eql(u8, modifier, "private")) break :blk self.parseNamedDeclaration();
+                const is_comptime = std.mem.eql(u8, modifier, "comptime");
+                if (!is_test and !is_comptime and !std.mem.eql(u8, modifier, "private")) break :blk self.parseNamedDeclaration();
                 _ = self.advance();
                 const declaration = try self.parseNamedDeclaration();
-                self.nodes.items(.visibility)[declaration] = .private;
+                if (!is_comptime) self.nodes.items(.visibility)[declaration] = .private;
                 self.nodes.items(.is_test)[declaration] = is_test;
+                self.nodes.items(.is_comptime)[declaration] = is_comptime;
                 self.spans.items[declaration].start = self.tokens.items(.start)[start];
                 break :blk declaration;
             },
@@ -472,7 +474,11 @@ pub const Parser = struct {
             .keyword_return => self.parseReturn(true, true),
             .keyword_break => self.parseLoopControl(true, .break_stmt),
             .keyword_continue => self.parseLoopControl(true, .continue_stmt),
-            .identifier => if (self.peekAt(self.token_cursor + 1) == .colon_equal)
+            .identifier => if (std.mem.eql(u8, self.tokenText(self.token_cursor), "comptime") and
+                self.peekAt(self.token_cursor + 1) == .identifier and
+                (self.peekAt(self.token_cursor + 2) == .colon_equal or self.peekAt(self.token_cursor + 2) == .colon))
+                self.parseComptimeDeclaration()
+            else if (self.peekAt(self.token_cursor + 1) == .colon_equal)
                 self.parseInferredDeclaration()
             else if (self.peekAt(self.token_cursor + 1) == .colon)
                 self.parseTypedDeclaration()
@@ -482,6 +488,27 @@ pub const Parser = struct {
                 self.parseExpressionStatement(),
             else => self.parseExpressionStatement(),
         };
+    }
+
+    /// `comptime x := <expr>;` / `comptime x: T = <expr>;` — desugars to a
+    /// local declaration whose initializer is a comptime expression.
+    fn parseComptimeDeclaration(self: *Parser) ParseError!NodeIndex {
+        const token = try self.expect(.identifier);
+        const name = try self.expect(.identifier);
+        if (self.peek() == .colon_equal) {
+            _ = try self.expect(.colon_equal);
+            const value = try self.parseExpression(true);
+            const wrapped = try self.addNodeWithSpanStart(.comptime_expr, token, .{ .node = value }, self.tokens.items(.start)[token]);
+            _ = try self.expect(.term);
+            return self.addNode(.inferred_decl, name, .{ .node = wrapped });
+        }
+        _ = try self.expect(.colon);
+        const ty = try self.parseType();
+        _ = try self.expect(.equal);
+        const value = try self.parseExpression(true);
+        const wrapped = try self.addNodeWithSpanStart(.comptime_expr, token, .{ .node = value }, self.tokens.items(.start)[token]);
+        _ = try self.expect(.term);
+        return self.addNode(.typed_decl, name, .{ .node_and_node = .{ ty, wrapped } });
     }
 
     fn parseComptimeStatement(self: *Parser) ParseError!NodeIndex {
@@ -822,9 +849,7 @@ pub const Parser = struct {
 
     fn isComptimeOperandStart(self: *Parser, token: TokenIndex) bool {
         return switch (self.peekAt(token)) {
-            .l_brace, .identifier, .number_literal, .string_literal, .char_literal,
-            .keyword_true, .keyword_false, .keyword_if, .keyword_match, .keyword_struct, .keyword_enum,
-            .l_paren, .l_bracket, .minus => true,
+            .l_brace, .identifier, .number_literal, .string_literal, .char_literal, .keyword_true, .keyword_false, .keyword_if, .keyword_match, .keyword_struct, .keyword_enum, .l_paren, .l_bracket, .minus => true,
             else => false,
         };
     }

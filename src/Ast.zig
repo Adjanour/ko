@@ -214,6 +214,10 @@ pub const Forest = struct {
         return forest.tree(id).nodes.items(.is_extern)[id.index];
     }
 
+    pub fn isComptime(forest: *const Forest, id: NodeId) bool {
+        return forest.tree(id).nodes.items(.is_comptime)[id.index];
+    }
+
     pub fn nodeModule(forest: *const Forest, id: NodeId) usize {
         if (forest.source_files.len == 0) return 0;
         return forest.source_files[id.file].module;
@@ -366,6 +370,7 @@ pub const Node = struct {
     visibility: Visibility = .public,
     is_test: bool = false,
     is_extern: bool = false,
+    is_comptime: bool = false,
     /// The token that identifies the node, such as an operator or declaration name.
     main_token: TokenIndex,
     data: Data,

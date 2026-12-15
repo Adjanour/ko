@@ -55,18 +55,22 @@ main :: () -> u64 {
     total += color_variant_count * 100;
     total += color_pair_fields * 1000;
 
-    // A comptime expression: evaluated during checking, folded to 15.
-    seed := comptime {
-        v: u64 = 0;
-        for i in u64(1)..u64(5) { v += i; }
-        v
-    };
-    total += seed;
+    // A comptime-marked procedure: this call folds at compile time.
+    total += seed_of();
 
     return total;
 }
 
 // --- everything below runs at compile time --------------------------------
+
+// `comptime` on a declaration marks the procedure compile-time-only: calls
+// to it from anywhere (including runtime code above) are evaluated during
+// checking and folded to constants. Sum 1..6 exclusive = 15.
+comptime seed_of :: () -> u64 {
+    v: u64 = 0;
+    for i in u64(1)..u64(6) { v += i; }
+    return v;
+}
 
 Builder :: struct { buffer: []u8, len: u64 }
 
