@@ -152,6 +152,28 @@ index_of :: (text: string, needle: u8) -> ?u64 {
     return none;
 }
 
+index_of_text :: (text: string, needle: string) -> ?u64 {
+    if needle.len == 0 {
+        return 0;
+    }
+    if needle.len > text.len {
+        return none;
+    }
+    for i in 0..text.len - needle.len + 1 {
+        if text[i..i + needle.len] == needle {
+            return i;
+        }
+    }
+    return none;
+}
+
+contains_text :: (text: string, needle: string) -> bool {
+    if index_of_text(text, needle) |position| {
+        return true;
+    }
+    return false;
+}
+
 contains :: (text: string, needle: u8) -> bool {
     if index_of(text, needle) |position| {
         return true;
@@ -265,6 +287,16 @@ test prefix_suffix_and_join :: () -> bool {
     parts[1] = "b";
     parts[2] = "c";
     return join(parts, ", ") == "a, b, c" && join(fill_slice(0, ""), ",") == "";
+}
+
+test substring_search :: () -> bool {
+    if index_of_text("hello world", "wor") |position| {
+        if position != 6 { return false; }
+    } else { return false; }
+    if index_of_text("hello", "") |position| {
+        if position != 0 { return false; }
+    } else { return false; }
+    return contains_text("hello", "ell") && !contains_text("hello", "z") && !contains_text("hi", "hello");
 }
 
 test builder_appends_bytes_and_strings :: () -> bool {

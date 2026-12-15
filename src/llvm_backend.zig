@@ -51,6 +51,9 @@ const Emitter = struct {
     types: records.TypeTable,
     string_literals: std.ArrayList(StringLiteral) = .empty,
     record_types_needed: std.ArrayList(records.TypeId) = .empty,
+    enum_types_seen: std.ArrayList(records.TypeId) = .empty,
+    array_types_seen: std.ArrayList(records.TypeId) = .empty,
+    slice_types_seen: std.ArrayList(records.TypeId) = .empty,
     needs_string_type: bool = false,
     needs_slice_type: bool = false,
     needs_memcmp: bool = false,
@@ -72,6 +75,9 @@ const Emitter = struct {
         defer self.overflow_intrinsics.deinit(self.allocator);
         defer self.string_literals.deinit(self.allocator);
         defer self.record_types_needed.deinit(self.allocator);
+        defer self.enum_types_seen.deinit(self.allocator);
+        defer self.array_types_seen.deinit(self.allocator);
+        defer self.slice_types_seen.deinit(self.allocator);
         try self.scan();
         try self.writer.writeAll("; ko LLVM IR (scaffold emitter)\n\n");
         if (self.needs_string_type) try self.writer.writeAll("%ko_string = type { ptr, i64 }\n");
@@ -104,6 +110,10 @@ const Emitter = struct {
                 }
             },
             .enumeration => |id| {
+                // Recursive enums (e.g. Json via []Json) revisit this type:
+                // mark visited before descending into variant fields.
+                for (self.enum_types_seen.items) |existing| if (existing == id) return;
+                try self.enum_types_seen.append(self.allocator, id);
                 const layout = self.types.enumeration(id) orelse return error.InvalidIr;
                 for (layout.variants) |variant| {
                     for (variant.fields) |field| {
@@ -113,12 +123,16 @@ const Emitter = struct {
                 }
             },
             .array => |id| {
+                for (self.array_types_seen.items) |existing| if (existing == id) return;
+                try self.array_types_seen.append(self.allocator, id);
                 const layout = self.types.array(id) orelse return error.InvalidIr;
                 const elem_ty = sema.fieldType(self.types, layout.ty.element) orelse return error.UnsupportedIrOperation;
                 try self.collectType(elem_ty);
             },
             .slice => |id| {
                 self.needs_slice_type = true;
+                for (self.slice_types_seen.items) |existing| if (existing == id) return;
+                try self.slice_types_seen.append(self.allocator, id);
                 const elem = self.types.sliceElement(id) orelse return error.InvalidIr;
                 const elem_ty = sema.fieldType(self.types, elem) orelse return error.UnsupportedIrOperation;
                 try self.collectType(elem_ty);
@@ -2661,6 +2675,20 @@ test "differential corpus: examples agree across AST, IR, and native engines" {
         .{ .source = "examples/arena/main.ko", .expected_native_stdout = "1047002\n", .expected_result = .{ .integer = 1047002 } },
         .{ .source = "examples/std_demo/main.ko", .expected_printed = "answer=42\n1007\n", .expected_native_stdout = "answer=42\n1007\n", .expected_result = .unit },
         .{ .source = "examples/line_count/main.ko", .args = &.{ "@examples/line_count/main.ko", "import" }, .expected_native_stdout = "2\n", .expected_result = .{ .integer = 2 } },
+        .{
+            .source = "examples/grep/main.ko",
+            .args = &.{ "@examples/grep/sample.txt", "error" },
+            .expected_printed = "error: device timeout after 30s\nerror: auth token expired\n",
+            .expected_native_stdout = "error: device timeout after 30s\nerror: auth token expired\n2\n",
+            .expected_result = .{ .integer = 2 },
+        },
+        .{
+            .source = "examples/json/main.ko",
+            .args = &.{"@examples/json/sample.json"},
+            .expected_printed = "{\n  \"name\": \"ko\",\n  \"version\": 1,\n  \"stable\": true,\n  \"notes\": null,\n  \"tags\": [\n    \"compiler\",\n    \"arena\",\n    \"native\"\n  ],\n  \"limits\": {\n    \"max_int\": 18446744073709551615,\n    \"ratio\": -1.5e3\n  },\n  \"nested\": {\n    \"empty\": [],\n    \"obj\": {},\n    \"quote\": \"say \\\"hi\\\"\",\n    \"unicode\": \"snowman: \xE2\x98\x83\"\n  }\n}\n",
+            .expected_native_stdout = "{\n  \"name\": \"ko\",\n  \"version\": 1,\n  \"stable\": true,\n  \"notes\": null,\n  \"tags\": [\n    \"compiler\",\n    \"arena\",\n    \"native\"\n  ],\n  \"limits\": {\n    \"max_int\": 18446744073709551615,\n    \"ratio\": -1.5e3\n  },\n  \"nested\": {\n    \"empty\": [],\n    \"obj\": {},\n    \"quote\": \"say \\\"hi\\\"\",\n    \"unicode\": \"snowman: \xE2\x98\x83\"\n  }\n}\n312\n",
+            .expected_result = .{ .integer = 312 },
+        },
         .{
             .source = "examples/access_log/main.ko",
             .args = &.{"@examples/access_log/sample.log"},

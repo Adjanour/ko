@@ -1642,15 +1642,16 @@ const FuncGen = struct {
                 try self.loadValue(.rcx, slice.end);
                 try self.cmpReg(.rax, .rcx);
                 try self.trapCond(0x7, .bounds); // ja begin>end
-                try self.loadValue(.rdx, slice.begin); // save begin
-                try self.loadValue(.r8, slice.end); // save end
+                // Save in r10/r8: elemPtr's scaleReg clobbers rdx/rcx/rax.
+                try self.loadValue(.r10, slice.begin);
+                try self.loadValue(.r8, slice.end);
                 try self.loadLength(slice.base); // rcx = len
                 try self.cmpReg(.r8, .rcx);
                 try self.trapCond(0x7, .bounds); // ja end>len
                 try self.elemPtr(slice.base, slice.begin, elem_ty);
                 try self.storeSlot(self.value_disp[id], .rax);
                 try self.movRegReg(.rax, .r8);
-                try self.regReg(0x29, .rax, .rdx); // len = end - begin
+                try self.regReg(0x29, .rax, .r10); // len = end - begin
                 try self.storeSlot(self.value_disp[id] + 8, .rax);
             },
             .fill_slice => |fill| {
@@ -4472,6 +4473,40 @@ test "x86 emission defines the remaining reflection lookups natively" {
         \\    return total;
         \\}
     , null, "50808310\n");
+}
+
+test "x86 subslices of non-power-of-two elements keep their length" {
+    // Regression: subslice saved `begin` in rdx, which scaleReg clobbers
+    // with the element size, producing a huge length and walking off the
+    // arena. Element size 24 (enum with slice payload) exercises imul.
+    try expectX86(std.testing.allocator,
+        \\J :: enum { A, B(s: []u64), C(x: u64) }
+        \\append_j :: (items: *[]J, count: *u64, value: J) -> void {
+        \\    if count.* == items.*.len {
+        \\        grown: []J = fill_slice(8, .A);
+        \\        for i in 0..count.* { grown[i] = items.*[i]; }
+        \\        items.* = grown;
+        \\    }
+        \\    items.*[count.*] = value;
+        \\    count.* += 1;
+        \\}
+        \\main :: () -> u64 {
+        \\    items: []J = fill_slice(0, .A);
+        \\    count: u64 = 0;
+        \\    append_j(&items, &count, .B(fill_slice(2, 7)));
+        \\    append_j(&items, &count, .C(3));
+        \\    total: u64 = 0;
+        \\    s: []J = items[0..count];
+        \\    for item in s {
+        \\        match item {
+        \\            .A => { total += 0; },
+        \\            .B(s2) => { total += s2.len; },
+        \\            .C(x) => { total += 40; },
+        \\        }
+        \\    }
+        \\    return total + count;
+        \\}
+    , null, "44\n");
 }
 
 test "x86 emission traps checked overflow and division by zero" {

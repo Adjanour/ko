@@ -1,0 +1,396 @@
+// A small recursive-descent JSON parser producing a Json tree of views
+// into the input text (strings and numbers keep their raw source slices;
+// string escapes are validated but not decoded).
+
+Json :: enum {
+    Null,
+    Bool(value: bool),
+    Num(text: string),
+    Str(text: string),
+    Arr(items: []Json),
+    Obj(names: []string, values: []Json),
+}
+
+Parser :: struct {
+    text: string,
+    pos: u64,
+    err: string,
+}
+
+parse_document :: (text: string) -> ?Json {
+    parser := Parser { text: text, pos: 0, err: "" };
+    value := parse_value(&parser);
+    skip_ws(&parser);
+    if parser.pos != text.len {
+        return none;
+    }
+    return value;
+}
+
+parse_value :: (parser: *Parser) -> ?Json {
+    skip_ws(parser);
+    state := parser.*;
+    if state.pos >= state.text.len {
+        fail_at(parser, "unexpected end of input");
+        return none;
+    }
+    byte := state.text[state.pos];
+    if byte == '"' {
+        if parse_string(parser) |text| {
+            return .Str(text);
+        }
+        return none;
+    }
+    if byte == '{' {
+        return parse_object(parser);
+    }
+    if byte == '[' {
+        return parse_array(parser);
+    }
+    if byte == 't' {
+        if parse_word(parser, "true") {
+            return .Bool(true);
+        }
+        return none;
+    }
+    if byte == 'f' {
+        if parse_word(parser, "false") {
+            return .Bool(false);
+        }
+        return none;
+    }
+    if byte == 'n' {
+        if parse_word(parser, "null") {
+            return .Null;
+        }
+        return none;
+    }
+    if byte == '-' || (byte >= '0' && byte <= '9') {
+        if parse_number(parser) |text| {
+            return .Num(text);
+        }
+        return none;
+    }
+    fail_at(parser, "unexpected character");
+    return none;
+}
+
+private parse_object :: (parser: *Parser) -> ?Json {
+    state := parser.*;
+    state.pos += 1; // consume '{'
+    parser.* = state;
+    names: []string = fill_slice(0, "");
+    values: []Json = fill_slice(0, .Null);
+    name_count: u64 = 0;
+    value_count: u64 = 0;
+    skip_ws(parser);
+    state = parser.*;
+    if state.pos < state.text.len && state.text[state.pos] == '}' {
+        state.pos += 1;
+        parser.* = state;
+        return .Obj(names, values);
+    }
+    while true {
+        skip_ws(parser);
+        state = parser.*;
+        if state.pos >= state.text.len || state.text[state.pos] != '"' {
+            fail_at(parser, "expected object key");
+            return none;
+        }
+        key := "";
+        if parse_string(parser) |parsed_key| {
+            key = parsed_key;
+        } else { return none; }
+        skip_ws(parser);
+        state = parser.*;
+        if state.pos >= state.text.len || state.text[state.pos] != ':' {
+            fail_at(parser, "expected ':' after object key");
+            return none;
+        }
+        state.pos += 1;
+        parser.* = state;
+        value: Json = .Null;
+        if parse_value(parser) |parsed| {
+            value = parsed;
+        } else { return none; }
+        append_string(&names, &name_count, key);
+        append_json_counted(&values, &value_count, value);
+        skip_ws(parser);
+        state = parser.*;
+        if state.pos < state.text.len && state.text[state.pos] == ',' {
+            state.pos += 1;
+            parser.* = state;
+            continue;
+        }
+        if state.pos < state.text.len && state.text[state.pos] == '}' {
+            state.pos += 1;
+            parser.* = state;
+            return .Obj(names[0..name_count], values[0..value_count]);
+        }
+        fail_at(parser, "expected ',' or '}' in object");
+        return none;
+    }
+    return none; // unreachable: the loop only exits via return
+}
+
+private parse_array :: (parser: *Parser) -> ?Json {
+    state := parser.*;
+    state.pos += 1; // consume '['
+    parser.* = state;
+    items: []Json = fill_slice(0, .Null);
+    count: u64 = 0;
+    skip_ws(parser);
+    state = parser.*;
+    if state.pos < state.text.len && state.text[state.pos] == ']' {
+        state.pos += 1;
+        parser.* = state;
+        return .Arr(items);
+    }
+    while true {
+        value: Json = .Null;
+        if parse_value(parser) |parsed| {
+            value = parsed;
+        } else { return none; }
+        append_json_counted(&items, &count, value);
+        skip_ws(parser);
+        state = parser.*;
+        if state.pos < state.text.len && state.text[state.pos] == ',' {
+            state.pos += 1;
+            parser.* = state;
+            continue;
+        }
+        if state.pos < state.text.len && state.text[state.pos] == ']' {
+            state.pos += 1;
+            parser.* = state;
+            return .Arr(items[0..count]);
+        }
+        fail_at(parser, "expected ',' or ']' in array");
+        return none;
+    }
+    return none; // unreachable: the loop only exits via return
+}
+
+private parse_string :: (parser: *Parser) -> ?string {
+    state := parser.*;
+    start := state.pos;
+    i := start + 1;
+    while i < state.text.len {
+        byte := state.text[i];
+        if byte == '"' {
+            state.pos = i + 1;
+            parser.* = state;
+            return state.text[start + 1..i];
+        }
+        if byte == '\\' {
+            i += 1;
+            if i >= state.text.len {
+                break;
+            }
+            esc := state.text[i];
+            if esc == 'u' {
+                if i + 5 > state.text.len {
+                    fail_at(parser, "invalid unicode escape");
+                    return none;
+                }
+                for j in i + 1..i + 5 {
+                    if !is_hex(state.text[j]) {
+                        fail_at(parser, "invalid unicode escape");
+                        return none;
+                    }
+                }
+                i += 5;
+                continue;
+            }
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                i += 1;
+                continue;
+            }
+            fail_at(parser, "invalid escape in string");
+            return none;
+        }
+        if byte < 32 {
+            fail_at(parser, "control character in string");
+            return none;
+        }
+        i += 1;
+    }
+    fail_at(parser, "unterminated string");
+    return none;
+}
+
+private parse_number :: (parser: *Parser) -> ?string {
+    state := parser.*;
+    start := state.pos;
+    i := start;
+    if i < state.text.len && state.text[i] == '-' {
+        i += 1;
+    }
+    if i >= state.text.len || !is_digit(state.text[i]) {
+        fail_at(parser, "invalid number");
+        return none;
+    }
+    if state.text[i] == '0' {
+        i += 1;
+    } else {
+        while i < state.text.len && is_digit(state.text[i]) {
+            i += 1;
+        }
+    }
+    if i < state.text.len && state.text[i] == '.' {
+        i += 1;
+        if i >= state.text.len || !is_digit(state.text[i]) {
+            fail_at(parser, "invalid number");
+            return none;
+        }
+        while i < state.text.len && is_digit(state.text[i]) {
+            i += 1;
+        }
+    }
+    if i < state.text.len && (state.text[i] == 'e' || state.text[i] == 'E') {
+        i += 1;
+        if i < state.text.len && (state.text[i] == '+' || state.text[i] == '-') {
+            i += 1;
+        }
+        if i >= state.text.len || !is_digit(state.text[i]) {
+            fail_at(parser, "invalid number");
+            return none;
+        }
+        while i < state.text.len && is_digit(state.text[i]) {
+            i += 1;
+        }
+    }
+    state.pos = i;
+    parser.* = state;
+    return state.text[start..i];
+}
+
+private parse_word :: (parser: *Parser, word: string) -> bool {
+    state := parser.*;
+    if state.pos + word.len > state.text.len {
+        fail_at(parser, "invalid literal");
+        return false;
+    }
+    if state.text[state.pos..state.pos + word.len] != word {
+        fail_at(parser, "invalid literal");
+        return false;
+    }
+    state.pos += word.len;
+    parser.* = state;
+    return true;
+}
+
+skip_ws :: (parser: *Parser) -> void {
+    state := parser.*;
+    while state.pos < state.text.len {
+        byte := state.text[state.pos];
+        if byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' {
+            break;
+        }
+        state.pos += 1;
+    }
+    parser.* = state;
+}
+
+private fail_at :: (parser: *Parser, message: string) -> void {
+    state := parser.*;
+    state.err = message;
+    parser.* = state;
+}
+
+private is_digit :: (byte: u8) -> bool {
+    return byte >= '0' && byte <= '9';
+}
+
+private is_hex :: (byte: u8) -> bool {
+    return is_digit(byte) || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F');
+}
+
+private append_string :: (items: *[]string, count: *u64, value: string) -> void {
+    if count.* == items.*.len {
+        new_capacity: u64 = 8;
+        if items.*.len > new_capacity {
+            new_capacity = items.*.len * 2;
+        }
+        grown: []string = fill_slice(new_capacity, "");
+        for i in 0..count.* {
+            grown[i] = items.*[i];
+        }
+        items.* = grown;
+    }
+    items.*[count.*] = value;
+    count.* += 1;
+}
+
+// Array append with growth + counting (objects keep parallel counts).
+private append_json_counted :: (items: *[]Json, count: *u64, value: Json) -> void {
+    if count.* == items.*.len {
+        new_capacity: u64 = 8;
+        if items.*.len > new_capacity {
+            new_capacity = items.*.len * 2;
+        }
+        grown: []Json = fill_slice(new_capacity, .Null);
+        for i in 0..count.* {
+            grown[i] = items.*[i];
+        }
+        items.* = grown;
+    }
+    items.*[count.*] = value;
+    count.* += 1;
+}
+
+test parses_scalars :: () -> bool {
+    if parse_document("42") |value| {
+        match value {
+            .Num(text) => { if text != "42" { return false; } },
+            _ => { return false; },
+        }
+    } else { return false; }
+    if parse_document("\"hi\\n\"") |value| {
+        match value {
+            .Str(text) => { if text.len != 4 { return false; } },
+            _ => { return false; },
+        }
+    } else { return false; }
+    if parse_document("true") |value| {
+        match value {
+            .Bool(flag) => { if !flag { return false; } },
+            _ => { return false; },
+        }
+    } else { return false; }
+    if parse_document("null") |value| {
+        match value {
+            .Null => {},
+            _ => { return false; },
+        }
+    } else { return false; }
+    return true;
+}
+
+test parses_nested_containers :: () -> bool {
+    if parse_document("[1, {\"a\": [true, null]}, []]") |value| {
+        match value {
+            .Arr(items) => {
+                if items.len != 3 { return false; }
+                match items[1] {
+                    .Obj(names, values) => {
+                        return names.len == 1 && names[0] == "a" && values.len == 1;
+                    },
+                    _ => { return false; },
+                }
+            },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
+test rejects_malformed_json :: () -> bool {
+    if parse_document("[1,]") |value| { return false; }
+    if parse_document("{\"a\":}") |value| { return false; }
+    if parse_document("\"unterminated") |value| { return false; }
+    if parse_document("01") |value| { return false; }
+    if parse_document("1 2") |value| { return false; }
+    if parse_document("tru") |value| { return false; }
+    if parse_document("\"bad\\xescape\"") |value| { return false; }
+    return true;
+}

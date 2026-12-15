@@ -1,0 +1,130 @@
+// JSON pretty-printer: parse a JSON document and print it indented
+// (2 spaces per level). Strings and numbers are re-emitted from their raw
+// source slices (parser.ko validates escapes/grammar without decoding).
+//
+//   ko build --native-x86=json examples/json/main.ko examples/json/build.ko
+//   ./json examples/json/sample.json
+//
+// Parse failures report `<path>: byte <n>: <message>` on stderr via the
+// fallible return and exit 1.
+
+import parser;
+import std.io;
+import std.strings;
+
+main :: (path: string) -> !u64 {
+    text := try io.read_text(path);
+    state := parser.Parser { text: text, pos: 0, err: "" };
+    value := parser.parse_value(&state);
+    if value |document| {
+        parser.skip_ws(&state);
+        if state.pos != text.len {
+            return fail(error_message(path, &state, "trailing characters"));
+        }
+        b := strings.init();
+        render(&b, document, 0);
+        io.print_text(strings.to_string(b));
+        io.print_text("\n");
+        return b.len;
+    }
+    return fail(error_message(path, &state, if state.err.len > 0 { state.err } else { "invalid JSON" }));
+}
+
+private error_message :: (path: string, state: *parser.Parser, problem: string) -> string {
+    b := strings.init();
+    strings.write_string(&b, path);
+    strings.write_string(&b, ": byte ");
+    append_u64(&b, state.*.pos);
+    strings.write_string(&b, ": ");
+    strings.write_string(&b, problem);
+    return strings.to_string(b);
+}
+
+private append_u64 :: (b: *strings.Builder, value: u64) -> void {
+    digits: []u8 = fill_slice(20, 0);
+    pos: u64 = 20;
+    remaining := value;
+    if remaining == 0 {
+        strings.write_byte(b, '0');
+        return;
+    }
+    while remaining > 0 {
+        pos -= 1;
+        digits[pos] = u8(remaining % 10 + '0');
+        remaining /= 10;
+    }
+    for i in pos..20 {
+        strings.write_byte(b, digits[i]);
+    }
+}
+
+private write_indent :: (b: *strings.Builder, level: u64) -> void {
+    for step in 0..level * 2 {
+        strings.write_byte(b, ' ');
+    }
+}
+
+private render :: (b: *strings.Builder, value: parser.Json, level: u64) -> void {
+    match value {
+        .Null => { strings.write_string(b, "null"); },
+        .Bool(flag) => {
+            if flag {
+                strings.write_string(b, "true");
+            } else {
+                strings.write_string(b, "false");
+            }
+        },
+        .Num(text) => { strings.write_string(b, text); },
+        .Str(text) => {
+            strings.write_byte(b, '"');
+            strings.write_string(b, text);
+            strings.write_byte(b, '"');
+        },
+        .Arr(items) => {
+            if items.len == 0 {
+                strings.write_string(b, "[]");
+                return;
+            }
+            strings.write_string(b, "[\n");
+            for item, index in items {
+                write_indent(b, level + 1);
+                render(b, item, level + 1);
+                if index + 1 < items.len {
+                    strings.write_string(b, ",");
+                }
+                strings.write_string(b, "\n");
+            }
+            write_indent(b, level);
+            strings.write_string(b, "]");
+        },
+        .Obj(names, values) => {
+            if names.len == 0 {
+                strings.write_string(b, "{}");
+                return;
+            }
+            strings.write_string(b, "{\n");
+            for name, index in names {
+                write_indent(b, level + 1);
+                strings.write_byte(b, '"');
+                strings.write_string(b, name);
+                strings.write_string(b, "\": ");
+                render(b, values[index], level + 1);
+                if index + 1 < names.len {
+                    strings.write_string(b, ",");
+                }
+                strings.write_string(b, "\n");
+            }
+            write_indent(b, level);
+            strings.write_string(b, "}");
+        },
+    }
+}
+
+test renders_pretty_json :: () -> bool {
+    if parser.parse_document("{\"a\":[1,true],\"b\":{}}") |value| {
+        b := strings.init();
+        render(&b, value, 0);
+        return strings.to_string(b) == "{\n  \"a\": [\n    1,\n    true\n  ],\n  \"b\": {}\n}";
+    }
+    return false;
+}

@@ -1,0 +1,21 @@
+// grep: print lines of a file containing a substring, then report the
+// match count as the return value (printed by the runner).
+//
+//   ko run examples/grep/main.ko -- examples/grep/sample.txt error
+//   ko build --native-x86=grep examples/grep/main.ko examples/grep/build.ko
+//   ./grep examples/grep/sample.txt timeout
+
+import std.io;
+import std.strings;
+
+main :: (path: string, pattern: string) -> !u64 {
+    lines := try io.read_lines(path);
+    hits: u64 = 0;
+    for line in lines {
+        if strings.contains_text(line, pattern) {
+            io.print_line(line);
+            hits += 1;
+        }
+    }
+    return hits;
+}

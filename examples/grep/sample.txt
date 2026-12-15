@@ -1,0 +1,6 @@
+boot ok
+mount rootfs
+error: device timeout after 30s
+retrying in 5s
+error: auth token expired
+shutdown clean

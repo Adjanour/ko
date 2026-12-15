@@ -1,0 +1,1 @@
+{"name":"ko","version":1,"stable":true,"notes":null,"tags":["compiler","arena","native"],"limits":{"max_int":18446744073709551615,"ratio":-1.5e3},"nested":{"empty":[],"obj":{},"quote":"say \"hi\"","unicode":"snowman: ☃"}}
