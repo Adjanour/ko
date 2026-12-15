@@ -159,6 +159,26 @@ pub fn compileGraph(
     return compileInputs(backing, target, "", metaprogram, "", graph, limits, diagnostic);
 }
 
+/// True when `word` appears in `text` delimited by non-identifier bytes
+/// (or text boundaries). Used for build-closure extraction: over-inclusion
+/// (a name mentioned in a comment or string) is safe, under-inclusion is not.
+fn containsWord(text: []const u8, word: []const u8) bool {
+    if (word.len == 0 or word.len > text.len) return false;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, word)) |at| {
+        const before_ok = at == 0 or !isIdentByte(text[at - 1]);
+        const after_at = at + word.len;
+        const after_ok = after_at == text.len or !isIdentByte(text[after_at]);
+        if (before_ok and after_ok) return true;
+        start = at + 1;
+    }
+    return false;
+}
+
+fn isIdentByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
 /// True when `text` has a top-level declaration of `name` (`name ::` at a
 /// line start), used to dedupe host signatures and inline extractions.
 fn declaresName(text: []const u8, name: []const u8) bool {
@@ -218,8 +238,9 @@ fn compileInputs(
         .loop_budget = &loop_budget,
     };
     var services: Services = .{ .tables = try metadata.emit(allocator, target, types), .generation = &generation };
-    // Inline metaprogramming: declarations from the entry module itself
-    // (its build/handlers/helpers, minus `main`) join the build program, so
+    // Inline metaprogramming: the build closure of entry-module
+    // declarations (build/handlers/comptime blocks and what they transitively
+    // reference, minus `main`) joins the build program, so
     // `build`/`type_decl_checked`/`enum_decl_checked` can live in main.ko.
     // Names the metaprogram source already declares win over extracted ones.
     var extracted: std.ArrayList(u8) = .empty;
@@ -230,7 +251,72 @@ fn compileInputs(
         if (input.files.len != 0) {
             const ast = &input.files[0];
             const root_range = ast.nodes.items(.data)[0].node_range;
-            for (ast.extra_data.items[root_range.start..root_range.end]) |child| {
+            const children = ast.extra_data.items[root_range.start..root_range.end];
+            // Only the build closure joins the build program: seeds are
+            // `build`, the checked-type handlers, and comptime blocks;
+            // other declarations join transitively when a seed references
+            // them by name. Extracting the whole entry module would drag
+            // runtime-only declarations (whose annotations may mention
+            // imported types the import-less build program cannot resolve)
+            // into the build check and fail unrelated programs.
+            var decl_ordinal: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+            defer decl_ordinal.deinit(allocator);
+            var decl_count: usize = 0;
+            for (children) |child| {
+                if (ast.nodes.items(.tag)[child] != .named_decl) continue;
+                try decl_ordinal.put(allocator, child, decl_count);
+                decl_count += 1;
+            }
+            const decl_names = try allocator.alloc([]const u8, decl_count);
+            const decl_texts = try allocator.alloc([]const u8, decl_count);
+            @memset(decl_names, "");
+            @memset(decl_texts, "");
+            const included = try allocator.alloc(bool, decl_count);
+            @memset(included, false);
+            var queue: std.ArrayList(usize) = .empty;
+            defer queue.deinit(allocator);
+            var seed_texts: std.ArrayList([]const u8) = .empty;
+            defer seed_texts.deinit(allocator);
+            for (children) |child| {
+                const tag = ast.nodes.items(.tag)[child];
+                if (tag == .comptime_decl) {
+                    const span = ast.spans.items[child];
+                    try seed_texts.append(allocator, ast.source[span.start..span.end]);
+                    continue;
+                }
+                if (tag != .named_decl) continue;
+                const ordinal = decl_ordinal.get(child).?;
+                if (ast.nodes.items(.is_test)[child]) continue;
+                const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
+                if (std.mem.eql(u8, name, "main")) continue;
+                if (declaresName(metaprogram, name)) continue;
+                const span = ast.spans.items[child];
+                decl_names[ordinal] = name;
+                decl_texts[ordinal] = ast.source[span.start..span.end];
+                if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "type_decl_checked") or std.mem.eql(u8, name, "enum_decl_checked")) {
+                    included[ordinal] = true;
+                    try queue.append(allocator, ordinal);
+                }
+            }
+            var seed_cursor: usize = 0;
+            var queue_cursor: usize = 0;
+            while (true) {
+                const text: []const u8 = if (seed_cursor < seed_texts.items.len) blk: {
+                    defer seed_cursor += 1;
+                    break :blk seed_texts.items[seed_cursor];
+                } else if (queue_cursor < queue.items.len) blk: {
+                    defer queue_cursor += 1;
+                    break :blk decl_texts[queue.items[queue_cursor]];
+                } else break;
+                for (decl_names, 0..) |candidate, ordinal| {
+                    if (candidate.len == 0 or included[ordinal]) continue;
+                    if (containsWord(text, candidate)) {
+                        included[ordinal] = true;
+                        try queue.append(allocator, ordinal);
+                    }
+                }
+            }
+            for (children) |child| {
                 if (ast.nodes.items(.tag)[child] == .comptime_decl) {
                     // Rewrite `comptime { ... }` as a synthetic procedure the
                     // pipeline dispatches right after `build`.
@@ -246,15 +332,48 @@ fn compileInputs(
                     continue;
                 }
                 if (ast.nodes.items(.tag)[child] != .named_decl) continue;
-                if (ast.nodes.items(.is_test)[child]) continue;
-                const name = ast.tokenText(ast.nodes.items(.main_token)[child]);
-                if (std.mem.eql(u8, name, "main")) continue;
-                if (declaresName(metaprogram, name)) continue;
-                const span = ast.spans.items[child];
-                try extracted.appendSlice(allocator, ast.source[span.start..span.end]);
+                const ordinal = decl_ordinal.get(child) orelse continue;
+                if (!included[ordinal]) continue;
+                try extracted.appendSlice(allocator, decl_texts[ordinal]);
                 try extracted.append(allocator, '\n');
             }
         }
+    }
+    // Comptime declarations in the separate metaprogram source dispatch too,
+    // after `build` and after the inline entry-module comptime blocks.
+    // Rewrite each to a synthetic procedure and blank it out of the text
+    // (length-preserving, so diagnostic offsets still line up): the build
+    // program checker does not execute top-level comptime declarations.
+    // A parse failure here is not reported — the build-program check below
+    // reports it in the metaprogram phase.
+    var cleaned_metaprogram: []const u8 = metaprogram;
+    if (metaprogram.len != 0) {
+        var parse_failure: ?interpreter.Diagnostic = null;
+        const sentinel = try allocator.dupeSentinel(u8, metaprogram, 0);
+        if (parseSource(allocator, sentinel, &parse_failure)) |parsed_value| {
+            var parsed = parsed_value;
+            defer parsed.deinit(allocator);
+            const ast = &parsed.ast;
+            const meta_root_range = ast.nodes.items(.data)[parsed.root].node_range;
+            var cleaned: ?[]u8 = null;
+            for (ast.extra_data.items[meta_root_range.start..meta_root_range.end]) |child| {
+                if (ast.nodes.items(.tag)[child] != .comptime_decl) continue;
+                const span = ast.spans.items[child];
+                const text = sentinel[span.start..span.end];
+                const brace = std.mem.indexOfScalar(u8, text, '{') orelse continue;
+                const synth = try std.fmt.allocPrint(allocator, "__comptime_{d}", .{comptime_names.items.len});
+                try comptime_names.append(allocator, synth);
+                try extracted.appendSlice(allocator, synth);
+                try extracted.appendSlice(allocator, " :: () ");
+                try extracted.appendSlice(allocator, text[brace..]);
+                try extracted.append(allocator, '\n');
+                if (cleaned == null) cleaned = try allocator.dupe(u8, metaprogram);
+                for (cleaned.?[span.start..span.end]) |*byte| {
+                    if (byte.* != '\n') byte.* = ' ';
+                }
+            }
+            if (cleaned) |text| cleaned_metaprogram = text;
+        } else |_| {}
     }
     const user_meta_len = extracted.items.len + metaprogram.len;
     const declares_emit_field = declaresName(extracted.items, "emit_field") or declaresName(metaprogram, "emit_field");
@@ -274,7 +393,7 @@ fn compileInputs(
     }
     const metaprogram_start = build_writer.written().len;
     try build_writer.writer.writeAll(extracted.items);
-    try build_writer.writer.writeAll(metaprogram);
+    try build_writer.writer.writeAll(cleaned_metaprogram);
     try build_writer.writer.writeAll("\n");
     if (!declares_emit_field) try build_writer.writer.writeAll("emit_field :: (id: u64, index: u64) {}\n");
     if (!declares_emit_source) try build_writer.writer.writeAll("emit_source :: (source: string) {}\n");
@@ -1954,6 +2073,46 @@ test "a graph build emits into the imported declaration's module" {
     const declaration = lowered.procedures[1].declaration;
     try testing.expectEqual(@as(usize, 1), image.program.forest.nodeModule(declaration));
     try testing.expectEqualStrings("<generated 1>", image.program.forest.source_files[declaration.file].path);
+}
+
+test "pipeline extraction includes only the build closure" {
+    // A runtime-only procedure whose annotation mentions an imported type
+    // must not be dragged into the import-less build program: previously
+    // extracting every entry declaration made `ko build` fail on such
+    // programs (e.g. examples/json) even with no build code at all.
+    const testing = std.testing;
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "model.ko", .data =
+        \\Item :: struct { v: u64 }
+    });
+    try directory.dir.writeFile(testing.io, .{ .sub_path = "main.ko", .data =
+        \\import model;
+        \\double_item :: (item: model.Item) -> u64 { return item.v * 2; }
+        \\main :: () -> u64 { return double_item(model.Item { v: 21 }); }
+    });
+    const path = try directory.dir.realPathFileAlloc(testing.io, "main.ko", allocator);
+    var load_failure: ?modules.Diagnostic = null;
+    const graph = try modules.load(testing.io, allocator, path, &load_failure);
+    var image = try compileGraph(testing.allocator, .native, graph, "", .{}, null);
+    defer image.deinit();
+    try testing.expectEqual(Value{ .integer = 42 }, try image.run());
+}
+
+test "comptime declarations in the metaprogram source dispatch after build" {
+    var image = try compile(
+        std.testing.allocator,
+        "Item :: struct { v: u64 }",
+        \\build :: () { emit_source("extra :: () -> u64 { return 2; }"); }
+        \\comptime { emit_source("generated :: () -> u64 { return 40; }"); }
+    ,
+        "main :: () -> u64 { return generated() + extra(); }",
+    );
+    defer image.deinit();
+    try std.testing.expectEqual(Value{ .integer = 42 }, try image.run());
 }
 
 test "graph build diagnostics keep the generated offset and emission site" {

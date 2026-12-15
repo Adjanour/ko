@@ -2,7 +2,7 @@
 // (2 spaces per level). Strings and numbers are re-emitted from their raw
 // source slices (parser.ko validates escapes/grammar without decoding).
 //
-//   ko build --native-x86=json examples/json/main.ko examples/json/build.ko
+//   ko build --native-x86=json examples/json/main.ko
 //   ./json examples/json/sample.json
 //
 // Parse failures report `<path>: byte <n>: <message>` on stderr via the

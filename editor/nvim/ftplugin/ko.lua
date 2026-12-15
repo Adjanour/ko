@@ -44,14 +44,17 @@ local function execute(action, args, quiet, bang)
   local output
   if action == 'build' or (action == 'run' and bang) then
     local build = cwd .. '/build.ko'
-    if vim.fn.filereadable(build) == 0 then build = checkout .. '/editor/empty.ko' end
     command[2] = 'build'
     if action == 'build' then
       output = cwd .. '/ko-out/' .. vim.fn.fnamemodify(path, ':t:r')
       vim.fn.mkdir(cwd .. '/ko-out', 'p')
       table.insert(command, (bang and '--native-x86=' or '--native=') .. output)
     end
-    vim.list_extend(command, { path, build })
+    -- A sibling build.ko joins the build (two-path form); without one,
+    -- single-path `ko build <main.ko>` suffices — including for programs
+    -- whose metaprogramming lives inline in main.ko.
+    table.insert(command, path)
+    if vim.fn.filereadable(build) == 1 then table.insert(command, build) end
   else
     table.insert(command, path)
   end

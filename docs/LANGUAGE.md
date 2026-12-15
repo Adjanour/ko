@@ -1373,8 +1373,9 @@ module itself (inline metaprogramming, as in `examples/inline_meta`): when
 the entry module declares `build`, `type_decl_checked`, or
 `enum_decl_checked`, every command (`run`, `check`, `test`, `build`,
 native backends) first runs the generation pipeline — the entry module's
-declarations except `main` and test declarations join the build program,
-whose submissions are then checked into the entry module. A separate
+build closure (`build`, handlers, comptime blocks, and what they
+transitively reference; never `main` or test declarations) joins the build
+program, whose submissions are then checked into the entry module. A separate
 `build.ko` may still add its own declarations; names it declares take
 precedence over extracted ones, and host signature declarations the user
 already wrote are not duplicated. Inline build helpers must not reference
@@ -1390,7 +1391,9 @@ anywhere an expression or statement is:
   executed by the pipeline (in source order, after `build`) — the inline
   form of a build procedure body, typically `emit_source`-ing generated
   declarations. Comptime declarations only run when the pipeline runs
-  (inline entry module or `ko build`), and only in the entry module.
+  (inline entry module or `ko build`), from the entry module or a
+  separate `build.ko`. The build-file contract is specified in
+  `docs/BUILD.md`.
 - `comptime <expr>` (including `comptime { ... }` blocks with a tail
   value) evaluates its operand during checking and folds the result to a
   constant (integers, booleans, floats, strings), like a named constant.

@@ -131,8 +131,9 @@ comptime {
 runs during compilation, after the `build` procedure (in source order among
 comptime declarations). This is the inline form of a build body — there is
 no need for a separate `build.ko` file to get compile-time side effects.
-Comptime declarations are only dispatched from the entry module; in a
-separate `build.ko` they are parsed and skipped (use `build` there).
+Comptime declarations dispatch from the entry module and from a separate
+`build.ko` (after `build`, entry-module blocks first, source order within
+each file); see `docs/BUILD.md` for the placement contract.
 Top-level comptime declarations only run when the pipeline runs (see §4);
 in a plain single-file check via the library API they are skipped, and any
 runtime references to their generated declarations then fail as unknown
@@ -184,8 +185,10 @@ Phases, in order:
    (computed-field type functions run here, via the evaluator).
 2. **Build program check.** A synthetic program is assembled from, in
    order: reflection host signatures (see §5), extracted entry-module
-   declarations in inline mode (all top-level decls except `main` and test
-   declarations; comptime blocks rewritten as `__comptime_N` procedures),
+   declarations in inline mode (the build closure: `build`, the handlers,
+   comptime blocks rewritten as `__comptime_N` procedures, and declarations
+   they transitively reference by name; `main` and test declarations never
+   join),
    then the separate metaprogram source if any, then `emit_field` /
    `emit_source` declarations. Host signatures the user already declared
    are deduplicated. The build program is checked with the reflection

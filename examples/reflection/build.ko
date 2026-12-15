@@ -1,1 +1,9 @@
+// This file intentionally contains only an empty `build` procedure.
+//
+// Its job is to opt examples/reflection/main.ko into the generation
+// pipeline (`ko build main.ko build.ko`): the pipeline appends the
+// reflection host signatures to the final check, which is what makes the
+// runtime lookup procedures (find_type, type_name, ...) callable from the
+// program at all, and runs them over the emitted descriptor tables.
+// No declarations are generated. See docs/BUILD.md.
 build :: () {}

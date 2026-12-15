@@ -19,9 +19,12 @@ the entry point and run from its directory. Escape spaces in arguments with a ba
 
 Saving triggers a check. Set `vim.g.ko_check_on_save = false` to disable it.
 Use `vim.diagnostic.open_float()` to read details. Checks and regular runs
-do not generate declarations. Both builds and `:KoRun!` use a sibling
-`build.ko`, falling back to `editor/empty.ko`. Use `:KoBuild!` for the
-reflection example and `:KoBuild` for programs using floats.
+do not generate declarations — unless the entry file itself declares
+`build`/handlers or a top-level `comptime {}` block, which opts every
+command into the pipeline. Both builds and `:KoRun!` pass a sibling
+`build.ko` when one exists, and otherwise use the single-path form.
+Use `:KoBuild!` for the reflection example and `:KoBuild` for programs
+using floats.
 
 For a standalone project, save the following as `main.ko` in a new directory.
 Run `:KoRun` or `:KoBuild`. The compiler embeds the standard library.

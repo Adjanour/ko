@@ -2,7 +2,7 @@
 // match count as the return value (printed by the runner).
 //
 //   ko run examples/grep/main.ko -- examples/grep/sample.txt error
-//   ko build --native-x86=grep examples/grep/main.ko examples/grep/build.ko
+//   ko build --native-x86=grep examples/grep/main.ko
 //   ./grep examples/grep/sample.txt timeout
 
 import std.io;
