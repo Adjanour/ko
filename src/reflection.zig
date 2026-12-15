@@ -931,6 +931,8 @@ const host_signatures =
     \\wrapped_payload_offset :: (id: u64) -> u64 {}
     \\type_tag :: (id: u64) -> ?u64 {}
     \\failure_payload_type :: (id: u64) -> ?u64 {}
+    \\is_integer_type :: (id: u64) -> bool {}
+    \\is_float_type :: (id: u64) -> bool {}
     \\field_name :: (id: u64, index: u64) -> string {}
     \\variant_name :: (id: u64, variant: u64) -> string {}
 ;
@@ -959,6 +961,8 @@ const reflection_externals = [_][]const u8{
     "wrapped_payload_offset",
     "type_tag",
     "failure_payload_type",
+    "is_integer_type",
+    "is_float_type",
     "field_name",
     "variant_name",
 };
@@ -1013,6 +1017,8 @@ const Services = struct {
             wrapped_payload_offset,
             type_tag,
             failure_payload_type,
+            is_integer_type,
+            is_float_type,
             field_name,
             variant_name,
         }, name) orelse {
@@ -1021,7 +1027,7 @@ const Services = struct {
         };
         const argument_count: usize = switch (operation) {
             .find_type => 1,
-            .wrapped_payload_type, .wrapped_payload_offset, .type_tag, .failure_payload_type => 1,
+            .wrapped_payload_type, .wrapped_payload_offset, .type_tag, .failure_payload_type, .is_integer_type, .is_float_type => 1,
             .record_type => 0,
             .field_count, .pointer_pointee, .slice_element, .emit_source, .enum_type, .enum_size, .enum_tag_type, .enum_payload_offset, .variant_count, .type_name, .type_size, .type_alignment => 1,
             .variant_field_offset, .variant_field_type => 3,
@@ -1061,6 +1067,19 @@ const Services = struct {
         const id = std.math.cast(usize, arguments[0].integer) orelse return error.InvalidHostCall;
         const raw = std.math.cast(u32, id) orelse return error.InvalidHostCall;
         switch (operation) {
+            .is_integer_type, .is_float_type => {
+                // Semantic kind predicates over host TypeIds, so handlers
+                // never compare against backing-value magic numbers.
+                // Primitive ids are always valid; other ids must resolve
+                // in the descriptor tables (as for the other lookups).
+                const valid = raw <= @backingInt(TypeId.f64) or self.tables.lookup(@fromBackingInt(raw)) != null;
+                if (!valid) return error.InvalidHostCall;
+                const result = if (operation == .is_integer_type)
+                    raw >= @backingInt(TypeId.i8) and raw <= @backingInt(TypeId.u64)
+                else
+                    raw >= @backingInt(TypeId.f32) and raw <= @backingInt(TypeId.f64);
+                return .{ .boolean = result };
+            },
             .type_tag, .failure_payload_type => {
                 const descriptor = self.tables.lookup(@fromBackingInt(raw)) orelse return error.InvalidHostCall;
                 const related = if (operation == .type_tag)

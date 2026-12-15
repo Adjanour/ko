@@ -219,6 +219,33 @@ Inline-mode constraints, all consequences of phase 2:
 - A runtime procedure named `build` in the entry module is therefore
   reserved for the pipeline.
 
+### Lifecycle semantics
+
+The pipeline is a fixed-point process with deterministic order:
+
+- **Generated types get events.** A handler submission that declares a new
+  named record/enum re-enters checking in the next wave and dispatches its
+  own `type_decl_checked`/`enum_decl_checked` event then — handlers can
+  build on handlers, in waves. Computed records never get an event (they
+  have no declaration).
+- **Handlers only see finished types.** Layouts and reflection metadata for
+  the whole graph are complete before `build` runs; dispatch happens
+  against checked types, never partially laid-out ones. A type submitted
+  in wave *n* is fully laid out at the wave's recheck before its event in
+  wave *n+1*.
+- **Cycles terminate as errors, not hangs.** Constant/signature/layout
+  dependency cycles are diagnosed (`constant_cycle`, `signature_cycle`,
+  `layout_dependency_cycle`); runaway generation hits the wave/submission/
+  byte limits and reports `GenerationLimitExceeded` at the generating
+  site. There is no caching or incrementality: every compilation
+  re-executes the pipeline from scratch.
+- **Deterministic.** Per wave, records dispatch in declaration order, then
+  enums; submissions apply in emission order. The build program has no
+  host IO (its only services are reflection lookups and `emit_*`), so
+  generation is a pure function of the checked program and target layout.
+- **Diagnostics point at the generating code**: fragment index and offset
+  within the fragment, plus the `emit_source` call site (`generated here`).
+
 ## 5. Reflection services
 
 Two families of host procedures exist. Signatures are the ones in
@@ -243,10 +270,14 @@ services — during build dispatch):
 | `wrapped_payload_type(id)`, `wrapped_payload_offset(id)` | `u64` |
 | `type_tag(id)` | `?u64` tag type id, `none` if untagged |
 | `failure_payload_type(id)` | `?u64` (`string` for fallibles) |
+| `is_integer_type(id)`, `is_float_type(id)` | `bool` semantic kind predicates |
 
 Ids are host `TypeId` backing values: primitives and records are sequential,
 enums/pointers/slices/arrays/wrappers live in their category ranges
 (`enum_type(0)` is `0x4000_0000`), and `"string"` is `TypeId.string`.
+Compare ids for *identity* (two fields of the same type, a field whose type
+is this record), but ask kind questions semantically — `is_integer_type(id)`
+rather than `id == 5 || id == 8` — so handlers don't encode backing values.
 Kind-mismatched or out-of-range lookups are `InvalidHostCall` in the
 interpreter; on the direct backend they trap with `invalid host call`
 (these signatures have no error channel). The LLVM backend does **not**
@@ -294,13 +325,18 @@ or comptime blocks/statements.
 
 - `Player.score`'s type is chosen by `ScoreType()` from `layout_size("Seed")`.
 - `PairU64` is a computed record via `record_type_of`.
-- A top-level `comptime {}` block sieves primes and emits `primes()`.
+- A top-level `comptime {}` block finds primes by trial division and emits
+  `primes()`.
 - `type_decl_checked` generates `describe_Point`/`describe_Player` by
-  inspecting field names/types/sizes (skipping the optional field).
-- `enum_decl_checked` emits `color_variant_count`/`color_pair_fields`,
-  with its `emit_source` wrapped in a `comptime {}` statement.
+  inspecting field names/types (integer fields via `is_integer_type`;
+  the optional field is skipped because its type is a wrapper, not an
+  integer).
+- `enum_decl_checked` emits `color_variant_count`/`color_pair_fields` and
+  a generated `color_name` procedure (one match arm per variant, built
+  from `variant_name`/`variant_field_count`), with its `emit_source`
+  wrapped in a `comptime {}` statement.
 - `main` calls the `comptime`-marked `seed_of()` (folded at its call site)
-  and the generated procedures; total `2344` on every engine.
+  and the generated procedures; total `2353` on every engine.
 
 `examples/metaprogramming_showcase` is the same program in the classic
 split form (`build.ko` holds the build proc and handlers), kept as the

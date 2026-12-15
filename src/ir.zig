@@ -977,9 +977,22 @@ const Builder = struct {
                     }
                     if (ast.tag(discarded) == .match_expr) {
                         _ = try self.lowerMatch(discarded, false);
-                    } else {
-                        _ = try self.expression(tail);
+                        // At a value-returning block end there is no
+                        // fallthrough block: the checker only lets lowering
+                        // reach here when every arm terminates (return /
+                        // break / continue), so the match join (now active)
+                        // is unreachable. Close it as invalid_path, mirroring
+                        // lowerMatch's exhaustion block, instead of demanding
+                        // a continuation that cannot exist.
+                        const next = fallthrough orelse {
+                            try self.finishActive(.{ .span = ast.span(statement), .operation = .invalid_path });
+                            return;
+                        };
+                        try self.emitDefers(self.defer_frames.items.len - 1);
+                        try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .jump = next } });
+                        return;
                     }
+                    _ = try self.expression(tail);
                     const next = fallthrough orelse return error.MissingReturn;
                     try self.emitDefers(self.defer_frames.items.len - 1);
                     try self.finishActive(.{ .span = ast.span(statement), .operation = .{ .jump = next } });
@@ -1116,7 +1129,15 @@ const Builder = struct {
             },
             else => return error.UnsupportedIrOperation,
         };
-        const next = fallthrough orelse return error.MissingReturn;
+        const next = fallthrough orelse {
+            // No continuation block: the checker proved this block cannot
+            // fall through (every path returns/breaks/continues), so the
+            // still-active block (e.g. a match join whose arms all return)
+            // is unreachable. Close it as invalid_path rather than demanding
+            // a continuation that cannot exist.
+            try self.finishActive(.{ .span = ast.span(scope), .operation = .invalid_path });
+            return;
+        };
         try self.emitDefers(self.defer_frames.items.len - 1);
         try self.finishActive(.{ .span = ast.span(scope), .operation = .{ .jump = next } });
     }

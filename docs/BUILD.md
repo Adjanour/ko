@@ -154,8 +154,8 @@ failures in the entry graph are reported against the entry file.
 
 | Example | Placement | What it shows |
 | --- | --- | --- |
-| `examples/inline_meta` | inline | build-block comptime, handler comptime statement, comptime proc, `layout_size` field choice |
-| `examples/metaprogramming_showcase` | `build.ko` | the classic split form; prime sieve in `build`, per-type generation in handlers |
+| `examples/inline_meta` | inline | build-block comptime, handler comptime statement, comptime proc, `layout_size` field choice, generated enum-to-string |
+| `examples/metaprogramming_showcase` | `build.ko` | the classic split form; trial-division prime search in `build`, per-type generation in handlers |
 | `examples/metaprogramming` | three-file | declarations/build/runtime split; handler generating into the types module |
 | `examples/reflection` | empty `build.ko` | pipeline opt-in solely to enable runtime reflection lookups |
 | everything else | none | single-path `ko run` / `ko build main.ko`; no stub build files |

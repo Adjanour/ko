@@ -1,7 +1,7 @@
 // Build-time metaprogramming for main.ko. Everything here runs during
 // `ko build <main.ko> <build.ko>`, executed on the IR interpreter with the
 // reflection host services (type_name, field_*, variant_*, ...). The build
-// procedures are ordinary Kō: they loop, sieve, string-build and inspect
+// procedures are ordinary Kō: they loop, search, string-build and inspect
 // the checked type tables, then submit new declarations with emit_source.
 //
 // Self-contained (no imports): the build module's layout pass does not
@@ -72,7 +72,8 @@ b_append_u64 :: (b: *Builder, value: u64) -> void {
 }
 
 build :: () {
-    // Sieve the primes below 20 at compile time and emit them as a table.
+    // Find the primes below 20 by trial division at compile time and emit
+    // them as a table.
     b := b_init();
     b_write_string(&b, "primes :: () -> [8]u64 { return [");
     first := true;
@@ -108,7 +109,7 @@ type_decl_checked :: (id: u64, count: u64) {
     first := true;
     for i in 0..count {
         field_ty := field_type(id, i);
-        if field_ty == 5 || field_ty == 8 {
+        if is_integer_type(field_ty) {
             if !first { b_write_string(&b, " + "); }
             first = false;
             b_write_string(&b, "u64(value.");

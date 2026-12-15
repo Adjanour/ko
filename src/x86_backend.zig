@@ -214,6 +214,8 @@ const Emitter = struct {
     refl_wrapped_payload_offset_index: ?usize = null,
     refl_type_tag_index: ?usize = null,
     refl_failure_payload_type_index: ?usize = null,
+    refl_is_integer_index: ?usize = null,
+    refl_is_float_index: ?usize = null,
     /// Module entry index -> index into the funcs list (bodies only), or
     /// null for externs. Helper indices are body-count based, not
     /// entry-count based, when externs are interleaved.
@@ -283,6 +285,8 @@ const Emitter = struct {
         if (std.mem.eql(u8, name, "wrapped_payload_offset")) return self.refl_wrapped_payload_offset_index;
         if (std.mem.eql(u8, name, "type_tag")) return self.refl_type_tag_index;
         if (std.mem.eql(u8, name, "failure_payload_type")) return self.refl_failure_payload_type_index;
+        if (std.mem.eql(u8, name, "is_integer_type")) return self.refl_is_integer_index;
+        if (std.mem.eql(u8, name, "is_float_type")) return self.refl_is_float_index;
         return null;
     }
 
@@ -2641,6 +2645,8 @@ const ReflectionOp = enum {
     wrapped_payload_offset,
     type_tag,
     failure_payload_type,
+    is_integer_type,
+    is_float_type,
 };
 
 fn scanReflectionNeeds(module: *const ir.Module) std.EnumSet(ReflectionOp) {
@@ -3182,6 +3188,29 @@ fn genReflOptionalLookup(emitter: *const Emitter, mode: u8) EmitError!FuncCode {
     return gen.code;
 }
 
+/// Semantic kind predicates (is_integer_type / is_float_type): validate the
+/// id via translation (traps on gaps like the host), then range-check the
+/// original host id in rdi. Returns 1/0 in rax.
+fn genReflPredicate(emitter: *const Emitter, lo: u64, hi: u64) EmitError!FuncCode {
+    var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
+    const false_label = gen.next_label;
+    gen.next_label += 1;
+    try emitTranslateId(&gen, .rdi);
+    try gen.movRegImm(.rcx, lo);
+    try gen.cmpReg(.rdi, .rcx);
+    try gen.jccPatch(0x2, .label, false_label); // jb below lo
+    try gen.movRegImm(.rcx, hi + 1);
+    try gen.cmpReg(.rdi, .rcx);
+    try gen.jccPatch(0x3, .label, false_label); // jae above hi
+    try gen.movRegImm(.rax, 1);
+    try gen.b(0xc3);
+    try gen.code.labels.put(emitter.allocator, false_label, gen.pos());
+    try gen.xorZero(.rax);
+    try gen.b(0xc3);
+    try resolveLabelPatches(&gen);
+    return gen.code;
+}
+
 fn genPrint(emitter: *const Emitter, signed: bool, newline: bool) EmitError!FuncCode {
     var gen = FuncGen{ .emitter = emitter, .body = undefined, .local_disp = &.{}, .value_disp = &.{} };
     const loop_label: u32 = 0;
@@ -3525,6 +3554,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .op = .wrapped_payload_offset, .field = &emitter.refl_wrapped_payload_offset_index },
         .{ .op = .type_tag, .field = &emitter.refl_type_tag_index },
         .{ .op = .failure_payload_type, .field = &emitter.refl_failure_payload_type_index },
+        .{ .op = .is_integer_type, .field = &emitter.refl_is_integer_index },
+        .{ .op = .is_float_type, .field = &emitter.refl_is_float_index },
     };
     for (refl_assign) |entry| {
         if (refl_needs.contains(entry.op)) {
@@ -3757,6 +3788,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
     if (emitter.refl_wrapped_payload_offset_index != null) try funcs.append(allocator, try genReflKindLoad(&emitter, refl_payload_offs_off, &.{ 6, 7 }));
     if (emitter.refl_type_tag_index != null) try funcs.append(allocator, try genReflOptionalLookup(&emitter, 0));
     if (emitter.refl_failure_payload_type_index != null) try funcs.append(allocator, try genReflOptionalLookup(&emitter, 1));
+    if (emitter.refl_is_integer_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.i8), @backingInt(records.TypeId.u64)));
+    if (emitter.refl_is_float_index != null) try funcs.append(allocator, try genReflPredicate(&emitter, @backingInt(records.TypeId.f32), @backingInt(records.TypeId.f64)));
     const entry_result = if (module.procedures[0].body) |body| body.result_type else null;
     try funcs.append(allocator, try genShim(&emitter, entry_result));
 
@@ -3875,6 +3908,8 @@ pub fn emitObject(allocator: std.mem.Allocator, module: *const ir.Module, writer
         .{ .name = "ko_ext_wrapped_payload_offset", .idx = emitter.refl_wrapped_payload_offset_index },
         .{ .name = "ko_ext_type_tag", .idx = emitter.refl_type_tag_index },
         .{ .name = "ko_ext_failure_payload_type", .idx = emitter.refl_failure_payload_type_index },
+        .{ .name = "ko_ext_is_integer_type", .idx = emitter.refl_is_integer_index },
+        .{ .name = "ko_ext_is_float_type", .idx = emitter.refl_is_float_index },
     };
     for (defined_exts) |defined| {
         const idx = defined.idx orelse continue;
@@ -4177,7 +4212,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     var gen_failure: ?@import("reflection.zig").GeneratedDiagnostic = null;
     var image = try @import("reflection.zig").compileGraph(allocator, .native, graph, "", .{}, &gen_failure);
     defer image.deinit();
-    try std.testing.expectEqual(interpreter.Value{ .integer = 2349 }, try image.run());
+    try std.testing.expectEqual(interpreter.Value{ .integer = 2353 }, try image.run());
     const module = try ir.lowerModule(allocator, &image.program, "main");
     defer module.deinit(allocator);
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -4189,7 +4224,7 @@ test "inline metaprogramming in the entry module runs interpreted and natively" 
     defer allocator.free(outcome.stdout);
     defer allocator.free(outcome.stderr);
     try std.testing.expect(outcome.exited_cleanly);
-    try std.testing.expectEqualStrings("2349\n", outcome.stdout);
+    try std.testing.expectEqualStrings("2353\n", outcome.stdout);
 }
 
 test "the file parser runs on the direct emitter" {
@@ -4527,6 +4562,45 @@ test "x86 emission defines the remaining reflection lookups natively" {
         \\    return total;
         \\}
     , null, "50808310\n");
+}
+
+test "x86 emission defines the semantic type predicates natively" {
+    try expectX86(std.testing.allocator,
+        \\extern is_integer_type :: (id: u64) -> bool;
+        \\extern is_float_type :: (id: u64) -> bool;
+        \\extern find_type :: (name: string) -> ?u64;
+        \\extern field_type :: (id: u64, index: u64) -> u64;
+        \\Node :: struct { a: u64, b: f32, c: string }
+        \\main :: () -> u64 {
+        \\    total: u64 = 0;
+        \\    if is_integer_type(5) { total += 100; }
+        \\    if is_integer_type(8) { total += 1000; }
+        \\    if is_float_type(9) { total += 10; }
+        \\    if is_float_type(10) { total += 1; }
+        \\    if find_type("Node") |nid| {
+        \\        if is_integer_type(field_type(nid, 0)) { total += 10000; }
+        \\        if is_float_type(field_type(nid, 1)) { total += 100000; }
+        \\        if is_integer_type(field_type(nid, 2)) { total += 1; }
+        \\    } else { return 0; }
+        \\    return total;
+        \\}
+    , null, "111111\n");
+}
+
+test "match statements whose arms all return lower at block end" {
+    // Regression: a discarded match in tail position at a value-returning
+    // block end demanded a fallthrough block; the join is unreachable when
+    // every arm returns and is now closed as invalid_path.
+    try expectX86(std.testing.allocator,
+        \\E :: enum { A, B }
+        \\f :: (x: E) -> u64 {
+        \\    match x {
+        \\        .A => { return 1; },
+        \\        .B => { return 2; },
+        \\    }
+        \\}
+        \\main :: () -> u64 { return f(.A) + f(.B); }
+    , null, "3\n");
 }
 
 test "x86 subslices of non-power-of-two elements keep their length" {
