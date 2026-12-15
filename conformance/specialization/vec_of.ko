@@ -1,0 +1,35 @@
+// EXPECT: run 210
+VecOf :: (T: type) -> type {
+    return struct { data: []T, len: u64 };
+}
+
+U64Vec :: VecOf(u64);
+
+push :: (v: *U64Vec, x: u64) -> void {
+    state := v.*;
+    if state.len == state.data.len {
+        grown: []u64 = fill_slice(state.data.len * 2 + 4, 0);
+        for j in 0..state.len {
+            grown[j] = state.data[j];
+        }
+        state.data = grown;
+    }
+    state.data[state.len] = x;
+    state.len += 1;
+    v.* = state;
+}
+
+main :: () -> u64 {
+    v := U64Vec { data: fill_slice(4, 0), len: 0 };
+    push(&v, 10);
+    push(&v, 20);
+    push(&v, 30);
+    push(&v, 40);
+    push(&v, 50);
+    push(&v, 60);
+    total: u64 = 0;
+    for i in 0..v.len {
+        total += v.data[i];
+    }
+    return total;
+}

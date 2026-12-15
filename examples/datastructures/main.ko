@@ -1,0 +1,361 @@
+// Foundational data structures by explicit instantiation (M6 seed — see
+// docs/EXPERIMENTS.md). Each container is a computed record type plus
+// procedures emitted by a compile-time generator, specialized per
+// instantiation:
+//
+//   VecOf(T)    — dynamic array (doubling growth)
+//   SetOf(T)    — open-addressing hash set (linear probing, 70% load grow)
+//   QueueOf(T)  — ring-buffer queue (doubling growth, linearized)
+//
+// Generators are ordinary compile-time procedures called from comptime
+// blocks; supported key/element types are strings and integers (hashing
+// for sets). Containers own arena-backed slices (fill_slice storage) and
+// mutate through *T copy-out/write-back, per the ownership model.
+//
+//   ko run examples/datastructures/main.ko
+
+VecOf :: (T: type) -> type {
+    return struct { data: []T, len: u64 };
+}
+
+SetOf :: (T: type) -> type {
+    return struct { keys: []T, used: []bool, count: u64, cap: u64 };
+}
+
+QueueOf :: (T: type) -> type {
+    return struct { buf: []T, head: u64, count: u64 };
+}
+
+U64Vec :: VecOf(u64);
+StringSet :: SetOf(string);
+U64Queue :: QueueOf(u64);
+
+main :: () -> u64 {
+    // Vec: push six values (grows past the initial capacity of 4).
+    v := u64_vec_init();
+    u64_vec_push(&v, 10);
+    u64_vec_push(&v, 20);
+    u64_vec_push(&v, 30);
+    u64_vec_push(&v, 40);
+    u64_vec_push(&v, 50);
+    u64_vec_push(&v, 60);
+    total: u64 = 0;
+    i: u64 = 0;
+    while i < u64_vec_len(v) {
+        total += u64_vec_get(v, i);
+        i += 1;
+    }
+
+    // Set: duplicates don't count twice.
+    s := string_set_init();
+    string_set_insert(&s, "a");
+    string_set_insert(&s, "b");
+    string_set_insert(&s, "a");
+    if string_set_contains(s, "b") {
+        total += 1000;
+    }
+    total += s.count;
+
+    // Queue: enqueue five, dequeue two, enqueue two more, dequeue rest.
+    q := u64_queue_init();
+    u64_queue_enqueue(&q, 1);
+    u64_queue_enqueue(&q, 2);
+    u64_queue_enqueue(&q, 3);
+    u64_queue_enqueue(&q, 4);
+    u64_queue_enqueue(&q, 5);
+    if u64_queue_dequeue(&q) |v| {
+        total += v;
+    }
+    if u64_queue_dequeue(&q) |v| {
+        total += v;
+    }
+    u64_queue_enqueue(&q, 6);
+    u64_queue_enqueue(&q, 7);
+    if u64_queue_dequeue(&q) |v| {
+        total += v;
+    }
+
+    return total; // vec 210 + set 1000 + count 2 + queue 1+2+3 = 1218
+}
+
+test vec_grows_and_reads_back :: () -> bool {
+    v := u64_vec_init();
+    i: u64 = 0;
+    while i < 100 {
+        u64_vec_push(&v, i * 3);
+        i += 1;
+    }
+    return u64_vec_len(v) == 100 && u64_vec_get(v, 0) == 0 && u64_vec_get(v, 99) == 297;
+}
+
+test set_contains_and_dedupes :: () -> bool {
+    s := string_set_init();
+    string_set_insert(&s, "x");
+    string_set_insert(&s, "y");
+    string_set_insert(&s, "x");
+    return s.count == 2 && string_set_contains(s, "x") && !string_set_contains(s, "z");
+}
+
+expect_dequeue :: (q: *U64Queue, expected: u64) -> bool {
+    if u64_queue_dequeue(q) |v| {
+        return v == expected;
+    }
+    return false;
+}
+
+test queue_fifo_wraps_and_empties :: () -> bool {
+    q := u64_queue_init();
+    u64_queue_enqueue(&q, 1);
+    u64_queue_enqueue(&q, 2);
+    u64_queue_enqueue(&q, 3);
+    if !expect_dequeue(&q, 1) {
+        return false;
+    }
+    u64_queue_enqueue(&q, 4);
+    if !expect_dequeue(&q, 2) {
+        return false;
+    }
+    if !expect_dequeue(&q, 3) {
+        return false;
+    }
+    if !expect_dequeue(&q, 4) {
+        return false;
+    }
+    if u64_queue_dequeue(&q) |_| {
+        return false;
+    }
+    return u64_queue_len(q) == 0;
+}
+
+// --- runtime hash helpers (used by generated set code) --------------------
+
+hash_string :: (s: string) -> u64 {
+    h: u64 = 1469598103934665603;
+    for i in 0..s.len {
+        h ^= u64(s[i]);
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
+hash_u64 :: (x: u64) -> u64 {
+    z := x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+hash_i64 :: (x: i64) -> u64 {
+    if x < 0 {
+        return hash_u64(u64(-(x + 1)) + 1);
+    }
+    return hash_u64(u64(x));
+}
+
+// --- string builder (compile-time source generation) ----------------------
+
+Builder :: struct { buffer: []u8, len: u64 }
+
+builder_init :: () -> Builder {
+    return Builder { buffer: fill_slice(0, 0), len: 0 };
+}
+
+builder_write_byte :: (b: *Builder, byte: u8) -> void {
+    state := b.*;
+    if state.len == state.buffer.len {
+        grown: []u8 = fill_slice(state.buffer.len * 2 + 16, 0);
+        for i in 0..state.len {
+            grown[i] = state.buffer[i];
+        }
+        state.buffer = grown;
+    }
+    state.buffer[state.len] = byte;
+    state.len += 1;
+    b.* = state;
+}
+
+builder_write :: (b: *Builder, text: string) -> void {
+    for i in 0..text.len {
+        builder_write_byte(b, text[i]);
+    }
+}
+
+builder_finish :: (b: Builder) -> string {
+    return bytes_to_string(b.buffer[0..b.len]);
+}
+
+// --- compile-time generation ----------------------------------------------
+
+comptime {
+    generate_vec("u64", "U64Vec", "u64_vec");
+    generate_set("string", "StringSet", "string_set");
+    generate_queue("u64", "U64Queue", "u64_queue");
+}
+
+empty_literal :: (ty: string) -> string {
+    if ty == "string" {
+        return "\"\"";
+    }
+    if ty == "bool" {
+        return "false";
+    }
+    if ty == "f32" || ty == "f64" {
+        return "0.0";
+    }
+    return "0";
+}
+
+// Hash call expression for a key type name, or "" if unsupported.
+hash_call_for :: (key_ty: string) -> string {
+    if key_ty == "string" {
+        return "hash_string(key)";
+    }
+    if key_ty == "i64" || key_ty == "i32" || key_ty == "i16" || key_ty == "i8" {
+        return "hash_i64(i64(key))";
+    }
+    if key_ty == "u64" || key_ty == "u32" || key_ty == "u16" || key_ty == "u8" {
+        return "hash_u64(u64(key))";
+    }
+    return "";
+}
+
+generate_vec :: (elem_ty: string, type_name: string, prefix: string) -> void {
+    b := builder_init();
+    builder_write(&b, prefix);
+    builder_write(&b, "_init :: () -> ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { return ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { data: fill_slice(4, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "), len: 0 }; }\n");
+    builder_write(&b, prefix);
+    builder_write(&b, "_push :: (v: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ", x: ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, ") -> void { state := v.*; if state.len == state.data.len { grown: []");
+    builder_write(&b, elem_ty);
+    builder_write(&b, " = fill_slice(state.data.len * 2 + 4, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "); for j in 0..state.len { grown[j] = state.data[j]; } state.data = grown; } state.data[state.len] = x; state.len += 1; v.* = state; }\n");
+    builder_write(&b, prefix);
+    builder_write(&b, "_get :: (v: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ", i: u64) -> ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, " { return v.data[i]; }\n");
+    builder_write(&b, prefix);
+    builder_write(&b, "_len :: (v: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> u64 { return v.len; }");
+    emit_source(builder_finish(b));
+}
+
+generate_set :: (elem_ty: string, type_name: string, prefix: string) -> void {
+    hash_call := hash_call_for(elem_ty);
+    if hash_call == "" {
+        m := builder_init();
+        builder_write(&m, "generate_set: unsupported element type ");
+        builder_write(&m, elem_ty);
+        compile_error(builder_finish(m));
+        return;
+    }
+    b := builder_init();
+    // init
+    builder_write(&b, prefix);
+    builder_write(&b, "_init :: () -> ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { return ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { keys: fill_slice(16, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "), used: fill_slice(16, false), count: 0, cap: 16 }; }\n");
+    // find
+    builder_write(&b, prefix);
+    builder_write(&b, "_find :: (s: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, ") -> u64 { idx := ");
+    builder_write(&b, hash_call);
+    builder_write(&b, " & (s.cap - 1); while s.used[idx] { if s.keys[idx] == key { return idx; } idx = (idx + 1) & (s.cap - 1); } return idx; }\n");
+    // contains
+    builder_write(&b, prefix);
+    builder_write(&b, "_contains :: (s: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, ") -> bool { return s.used[");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(s, key)]; }\n");
+    // grow
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow :: (s: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> void { state := s.*; newcap := state.cap * 2; fresh := ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { keys: fill_slice(newcap, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "), used: fill_slice(newcap, false), count: 0, cap: newcap }; for i in 0..state.keys.len { if state.used[i] { ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_insert(&fresh, state.keys[i]); } } s.* = fresh; }\n");
+    // insert
+    builder_write(&b, prefix);
+    builder_write(&b, "_insert :: (s: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ", key: ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, ") -> void { state := s.*; idx := ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(state, key); if state.used[idx] { return; } if (state.count + 1) * 10 > state.cap * 7 { ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow(s); state = s.*; idx = ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_find(state, key); } state.keys[idx] = key; state.used[idx] = true; state.count += 1; s.* = state; }");
+    emit_source(builder_finish(b));
+}
+
+generate_queue :: (elem_ty: string, type_name: string, prefix: string) -> void {
+    b := builder_init();
+    // init
+    builder_write(&b, prefix);
+    builder_write(&b, "_init :: () -> ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { return ");
+    builder_write(&b, type_name);
+    builder_write(&b, " { buf: fill_slice(8, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "), head: 0, count: 0 }; }\n");
+    // grow (linearize)
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow :: (q: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> void { state := q.*; fresh: []");
+    builder_write(&b, elem_ty);
+    builder_write(&b, " = fill_slice(state.buf.len * 2 + 8, ");
+    builder_write(&b, empty_literal(elem_ty));
+    builder_write(&b, "); for j in 0..state.count { fresh[j] = state.buf[(state.head + j) % state.buf.len]; } state.buf = fresh; state.head = 0; q.* = state; }\n");
+    // enqueue
+    builder_write(&b, prefix);
+    builder_write(&b, "_enqueue :: (q: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ", x: ");
+    builder_write(&b, elem_ty);
+    builder_write(&b, ") -> void { state := q.*; if state.count == state.buf.len { ");
+    builder_write(&b, prefix);
+    builder_write(&b, "_grow(q); state = q.*; } tail := (state.head + state.count) % state.buf.len; state.buf[tail] = x; state.count += 1; q.* = state; }\n");
+    // dequeue
+    builder_write(&b, prefix);
+    builder_write(&b, "_dequeue :: (q: *");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> ?");
+    builder_write(&b, elem_ty);
+    builder_write(&b, " { state := q.*; if state.count == 0 { return none; } v := state.buf[state.head]; state.head = (state.head + 1) % state.buf.len; state.count -= 1; q.* = state; return v; }\n");
+    // len
+    builder_write(&b, prefix);
+    builder_write(&b, "_len :: (q: ");
+    builder_write(&b, type_name);
+    builder_write(&b, ") -> u64 { return q.count; }");
+    emit_source(builder_finish(b));
+}

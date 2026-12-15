@@ -185,6 +185,28 @@ Correctness pass over the checklist from the consolidated review:
 Remaining known limitations are recorded in the friction log; this
 state is tagged as the experimental reference checkpoint.
 
+## M6 seed: foundational data structures (`examples/datastructures`)
+
+Vec (doubling growth), hash set (open addressing via the hashmap
+pattern), and ring-buffer queue, each as a computed record
+(`VecOf`/`SetOf`/`QueueOf` anonymous structs) with procedures emitted
+by explicit-instantiation generators — the largest generated-code
+exercise so far. Verified identical (1218) on interpreter, LLVM, and
+direct x86, with guest tests for growth, dedupe, FIFO wrap/empty.
+
+Friction found:
+
+- Optional values have no fallback operator in expressions (`or` is
+  fallible-only) and don't compare against payloads (`opt != 1`
+  rejected): dequeue-style code needs `if … |v|` captures throughout.
+  Expressible, but the idiom asymmetry (fallible `or` vs optional
+  capture) is a recurring papercut.
+- Generator boilerplate dominates: three generators × string-building
+  is most of the file. This is F12 measured again at larger scale —
+  the awkwardness is in *assembly*, not in deciding the algorithms.
+
+Next M6 increments: tokenizer (Project 2) on top of these containers.
+
 ## Metrics (this machine, direct-backend builds incl. `zig cc` link)
 
 | Experiment | Compile+link wall time | Peak child RSS* | Native binary | Generated source |
