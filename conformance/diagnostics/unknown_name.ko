@@ -1,0 +1,4 @@
+// EXPECT: reject
+main :: () -> u64 {
+    return missing_name + 1;
+}

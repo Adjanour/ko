@@ -1,0 +1,18 @@
+// EXPECT: run 60
+next_val :: (state: *u64) -> ?u64 {
+    if state.* >= 4 {
+        return none;
+    }
+    v := state.*;
+    state.* = v + 1;
+    return v * 10;
+}
+
+main :: () -> u64 {
+    state: u64 = 0;
+    total: u64 = 0;
+    while next_val(&state) |v| {
+        total += v;
+    }
+    return total;
+}

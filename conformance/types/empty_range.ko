@@ -1,0 +1,4 @@
+// EXPECT: reject
+main :: () -> u64 {
+    return match 5 { 5..5 => 1, _ => 0 };
+}

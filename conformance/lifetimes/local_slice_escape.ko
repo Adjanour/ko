@@ -1,0 +1,8 @@
+// EXPECT: reject
+Holder :: struct { items: []u64 }
+
+main :: () -> u64 {
+    tags: [2]u64 = [1, 2];
+    h := Holder { items: tags[0..2] };
+    return h.items[0];
+}

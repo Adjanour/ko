@@ -1,0 +1,5 @@
+// EXPECT: trap division by zero
+main :: () -> u64 {
+    a: i64 = 42;
+    return u64(a / 0);
+}

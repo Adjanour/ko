@@ -1,0 +1,5 @@
+// EXPECT: trap overflow
+main :: () -> u64 {
+    xs: [1]i64 = [-1];
+    return u64(xs[0]);
+}

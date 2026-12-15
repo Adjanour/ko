@@ -1,0 +1,21 @@
+// EXPECT: run 42
+HashMapOf :: (K: type, V: type) -> type {
+    return struct {
+        keys: []K,
+        vals: []V,
+        used: []bool,
+        count: u64,
+        cap: u64,
+    };
+}
+
+StringU64Map :: HashMapOf(string, u64);
+
+main :: () -> u64 {
+    m := StringU64Map { keys: fill_slice(16, ""), vals: fill_slice(16, 0), used: fill_slice(16, false), count: 0, cap: 16 };
+    m.keys[0] = "Accra";
+    m.vals[0] = 42;
+    m.used[0] = true;
+    m.count = 1;
+    return m.vals[0] + m.count - 1;
+}

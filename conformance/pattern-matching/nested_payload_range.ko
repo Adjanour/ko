@@ -1,0 +1,14 @@
+// EXPECT: run 9
+Reading :: enum { Value(n: i64), Missing }
+
+band :: (r: Reading) -> u64 {
+    return match r {
+        .Value(90..101) => 9,
+        .Value(_) => 1,
+        .Missing => 0,
+    };
+}
+
+main :: () -> u64 {
+    return band(.Value(95));
+}

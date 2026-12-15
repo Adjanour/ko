@@ -1,0 +1,10 @@
+// EXPECT: run 2
+main :: () -> u64 {
+    // `|v|` binds the captured payload; the bit-or inside the condition
+    // expression (6 & 3) is not confused with capture delimiters.
+    n: ?u64 = 6 & 3;
+    if n |v| {
+        return v;
+    }
+    return 0;
+}

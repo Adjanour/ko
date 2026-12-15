@@ -1,0 +1,6 @@
+// EXPECT: run 44
+main :: () -> u64 {
+    a: u8 = 200;
+    b: u8 = 100;
+    return u64(a +% b);
+}

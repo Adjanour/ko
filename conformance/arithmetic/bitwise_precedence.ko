@@ -1,0 +1,9 @@
+// EXPECT: run 3
+main :: () -> u64 {
+    a: u64 = 1;
+    b: u64 = 2;
+    c: u64 = 3;
+    // & binds tighter than ^, which binds tighter than |:
+    // 1 | (2 ^ (3 & 1)) = 1 | (2 ^ 1) = 1 | 3 = 3
+    return a | b ^ c & 1;
+}

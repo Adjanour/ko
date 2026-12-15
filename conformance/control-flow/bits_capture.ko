@@ -1,0 +1,8 @@
+// EXPECT: run 10
+main :: () -> u64 {
+    n: ?u64 = 42;
+    c: u64 = 0;
+    if n |_| { c = 7; }
+    while n |_| { c += 1; if c == 10 { n = none; } }
+    return c;
+}

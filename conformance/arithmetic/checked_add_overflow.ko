@@ -1,0 +1,5 @@
+// EXPECT: trap overflow
+main :: () -> u64 {
+    m: i64 = 9223372036854775807;
+    return u64(m + 1);
+}

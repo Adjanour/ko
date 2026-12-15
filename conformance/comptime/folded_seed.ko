@@ -1,0 +1,12 @@
+// EXPECT: run 15
+comptime seed_of :: () -> u64 {
+    v: u64 = 0;
+    for i in u64(1)..u64(6) {
+        v += i;
+    }
+    return v;
+}
+
+main :: () -> u64 {
+    return seed_of();
+}

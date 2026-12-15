@@ -1,0 +1,11 @@
+// EXPECT: run 42
+PairOf :: (T: type) -> type {
+    return struct { first: T, second: T };
+}
+
+PairU64 :: PairOf(u64);
+
+main :: () -> u64 {
+    p := PairU64 { first: 20, second: 22 };
+    return p.first + p.second;
+}

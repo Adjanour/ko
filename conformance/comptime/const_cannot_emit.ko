@@ -1,0 +1,11 @@
+// EXPECT: reject
+try_emit :: () -> u64 {
+    emit_source("leaked :: 1;");
+    return 1;
+}
+
+value :: try_emit();
+
+main :: () -> u64 {
+    return value;
+}

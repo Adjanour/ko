@@ -1,0 +1,5 @@
+// EXPECT: reject
+main :: () -> u64 {
+    x: f64 = 1.5;
+    return u64(x & 1.0);
+}

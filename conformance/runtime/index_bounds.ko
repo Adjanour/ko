@@ -1,0 +1,5 @@
+// EXPECT: trap bounds
+main :: () -> u64 {
+    xs: []u64 = fill_slice(2, 9);
+    return xs[5];
+}

@@ -1,0 +1,9 @@
+// EXPECT: reject
+leak :: () -> *u64 {
+    x: u64 = 1;
+    return &x;
+}
+
+main :: () -> u64 {
+    return leak().*;
+}

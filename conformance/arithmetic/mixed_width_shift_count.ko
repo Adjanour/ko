@@ -1,0 +1,6 @@
+// EXPECT: run 1024
+main :: () -> u64 {
+    a: u64 = 1;
+    n: u8 = 10;
+    return a << n;
+}
